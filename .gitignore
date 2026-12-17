@@ -1,0 +1,9 @@
+proxy_state.json
+proxy_state.json.tmp.*
+installed_mcps/*
+!installed_mcps/.gitkeep
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
