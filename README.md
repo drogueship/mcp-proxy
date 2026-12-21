@@ -1,14 +1,12 @@
-# MCP Proxy — Standalone PHP MCP Gateway (Zero Bundled Servers)
+# MCP Proxy — Standalone PHP MCP Gateway
 
-> **Status: Early Alpha** — A standalone PHP JSON-RPC 2.0 Streamable HTTP MCP gateway and browser control panel that ships with **no built-in MCP servers**.
-
-Connect it to an [`mcp-cache`](https://github.com/drogueship/mcp-cache) repository (via `catalog.json`), clone third-party Git stdio MCP servers, or proxy remote/local HTTP/SSE MCP endpoints — all behind a single URL for your AI client.
+A standalone PHP JSON-RPC 2.0 Streamable HTTP MCP gateway and browser control panel.
 
 Windows users will require PHP and Python, installers can be found online or via helper at [`win-essence`](https://github.com/drogueship/win-essence)
 
 ## Features
 
-- **Zero Bundled MCP Servers** — Starts clean (`mcp_tour` helper only). Every tool comes from servers you explicitly install or connect.
+- **Starts clean** (`mcp_tour` helper only). Every tool comes from servers you explicitly install or connect.
 - **MCP Cache Catalog Installer (`catalog.php`)** — Point the dashboard at an `mcp-cache` GitHub URL, raw `catalog.json` URL, or local checkout folder to browse, install (via `git sparse-checkout` or local copy), build isolated `.venv` environments, and toggle individual MCP servers.
 - **Upstream HTTP/SSE & Stdio Routing (`upstream_client.php` + `stdio_bridge.py`)** — Discovers tools via `initialize` -> `tools/list`, prevents name collisions via prefixes, handles both `application/json` and `text/event-stream`, and routes live `tools/call` requests with proxy loop protection (`X-Santa-Proxy-Hop`).
 - **Lazy Discovery ("See More") Mode** — Toggle between Full tool lists and Compact mode (`mcp_discover_tools` + `mcp_call_tool`) to keep LLM context lean across many servers.
