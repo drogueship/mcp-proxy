@@ -157,28 +157,43 @@ function mcpResolveListedTools(array $effective, array $state): array
 
 function mcpDefaultCacheSources(): array
 {
+    $sources = [];
+    
     $envSource = trim((string)(getenv('MCP_CACHE_URL') ?: ''));
     if ($envSource !== '') {
-        return [[
+        $sources[] = [
             'id' => 'cache_env',
             'name' => 'Configured MCP Cache',
             'location' => $envSource,
             'branch' => trim((string)(getenv('MCP_CACHE_BRANCH') ?: 'main')),
             'added_at' => gmdate('c'),
-        ]];
+        ];
+        return $sources;
     }
+    
     // Auto-detect sibling ../mcp-cache checkout when running side-by-side locally
     $sibling = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'mcp-cache';
     if (is_file($sibling . DIRECTORY_SEPARATOR . 'catalog.json')) {
-        return [[
+        $sources[] = [
             'id' => 'cache_local_sibling',
             'name' => 'Local MCP Cache (../mcp-cache)',
             'location' => $sibling,
             'branch' => 'main',
             'added_at' => gmdate('c'),
-        ]];
+        ];
+        return $sources;
     }
-    return [];
+    
+    // Default to GitHub mcp-cache repo
+    $sources[] = [
+        'id' => 'cache_default',
+        'name' => 'Default MCP Cache',
+        'location' => 'https://github.com/drogueship/mcp-cache',
+        'branch' => 'main',
+        'added_at' => gmdate('c'),
+    ];
+    
+    return $sources;
 }
 
 function mcpDefaultState(): array
