@@ -133,6 +133,13 @@ function renderMcpDashboard(array $bootstrapState): void
         .toast.ok { border-left-color: var(--green); }
         .toast.err { border-left-color: var(--red); }
         .env-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; margin-bottom: 16px; }
+        .env-row { display: grid; grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr) auto auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+        .env-row input { width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; color: var(--text); font-family: var(--mono); font-size: 0.8rem; outline: none; }
+        .env-row input:focus { border-color: var(--accent); }
+        .chip-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+        .chip { appearance: none; background: var(--bg-card); border: 1px solid var(--border); color: var(--accent); font-family: var(--mono); font-size: 0.74rem; padding: 3px 8px; border-radius: 999px; cursor: pointer; }
+        .chip:hover { background: var(--bg-hover); border-color: var(--accent); }
+        .chip.secret { color: #fcd34d; border-color: rgba(245,158,11,0.35); }
     </style>
 </head>
 <body>
@@ -354,6 +361,43 @@ function renderMcpDashboard(array $bootstrapState): void
     </div>
 </div>
 
+<!-- Stdio Server Config & Env Modal -->
+<div class="modal-backdrop" id="stdioConfigModal">
+    <div class="modal">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <h3 id="stdioModalTitle" style="margin:0;">Configure Stdio Server</h3>
+            <button class="btn btn-sm" id="stdioModalClose" type="button">✕ Close</button>
+        </div>
+        <div id="stdioModalCmd" class="item-url" style="margin-bottom:14px;"></div>
+        <form id="stdioConfigForm">
+            <input type="hidden" id="stdioEditId" value="">
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+                <div class="field"><label for="stdioEditName">Display Name</label><input type="text" id="stdioEditName" required></div>
+                <div class="field"><label for="stdioEditPrefix">Tool Name Prefix</label><input type="text" id="stdioEditPrefix" placeholder="e.g. citadel"></div>
+            </div>
+            <label class="check-row"><input type="checkbox" id="stdioEditPublic"><span>Expose in Public Mode (<code>public.php</code>)</span></label>
+
+            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+                    <label style="font-size:0.84rem; font-weight:600; color:var(--text);">Environment Variables</label>
+                    <button class="btn btn-sm" id="btnAddEnvRow" type="button">➕ Add Variable</button>
+                </div>
+                <div id="stdioEnvHintsWrap" style="display:none; margin-bottom:10px;">
+                    <div style="font-size:0.75rem; color:var(--text-muted);">Detected in server code (click to add):</div>
+                    <div class="chip-bar" id="stdioEnvHints"></div>
+                </div>
+                <div id="stdioEnvRows"></div>
+                <div class="sub-hint">Secret values (<code>*_TOKEN</code>, <code>*_PASSWORD</code>, <code>*_KEY</code>, etc.) are masked in the UI. Leave a masked field blank to keep its saved value.</div>
+            </div>
+
+            <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">
+                <button class="btn" id="stdioModalCancel" type="button">Cancel</button>
+                <button class="btn btn-primary" id="stdioSaveBtn" type="submit">💾 Save &amp; Sync</button>
+            </div>
+        </form>
+    </div>
+</div>
+
 <div class="toast-wrap" id="toastWrap"></div>
 
 <script>
@@ -506,6 +550,7 @@ function renderMcpDashboard(array $bootstrapState): void
                         ${!srv.installed ? `
                             <button class="btn btn-sm btn-primary" type="button" data-install-srv="${esc(srv.id)}" data-source-id="${esc(srv.source_id)}" ${isLocal ? '' : 'disabled'}>⬇ Install &amp; Load</button>
                         ` : `
+                            ${srv.upstream_id ? `<button class="btn btn-sm" type="button" data-config-stdio="${esc(srv.upstream_id)}" ${isLocal ? '' : 'disabled'}>⚙ Config / Env</button>` : ''}
                             <button class="btn btn-sm" type="button" data-setup-srv="${esc(srv.id)}" ${isLocal ? '' : 'disabled'}>⚙ Setup .venv</button>
                             <label class="switch" title="Load/Unload ${esc(srv.id)} into proxy">
                                 <input type="checkbox" data-load-srv="${esc(srv.id)}" ${srv.loaded ? 'checked' : ''} ${isLocal ? '' : 'disabled'}>
@@ -556,7 +601,9 @@ function renderMcpDashboard(array $bootstrapState): void
                     </div>
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                         <button class="btn btn-sm" type="button" data-sync-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>🔄 Sync</button>
-                        ${up.transport !== 'stdio' ? `<button class="btn btn-sm" type="button" data-edit-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>✎ Edit</button>` : ''}
+                        ${up.transport === 'stdio'
+                            ? `<button class="btn btn-sm" type="button" data-config-stdio="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>⚙ Config${up.env_count ? ` (${up.env_count} env)` : ''}</button>`
+                            : `<button class="btn btn-sm" type="button" data-edit-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>✎ Edit</button>`}
                         <button class="btn btn-sm btn-danger" type="button" data-del-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>✕</button>
                         <label class="switch"><input type="checkbox" data-toggle-up="${esc(up.id)}" ${up.enabled ? 'checked' : ''} ${isLocal ? '' : 'disabled'}><span class="slider"></span></label>
                     </div>
@@ -835,6 +882,46 @@ function renderMcpDashboard(array $bootstrapState): void
             }
             return;
         }
+        const configStdio = e.target.closest('[data-config-stdio]');
+        if (configStdio) {
+            openStdioConfigModal(configStdio.dataset.configStdio);
+            return;
+        }
+        const hintChip = e.target.closest('[data-add-env-hint]');
+        if (hintChip) {
+            const key = hintChip.dataset.addEnvHint;
+            const isSec = hintChip.dataset.hintSecret === '1';
+            const rows = Array.from($('stdioEnvRows').querySelectorAll('.env-row'));
+            const existingRow = rows.find((r) => r.querySelector('input[data-env-key]')?.value.trim() === key);
+            if (existingRow) {
+                existingRow.querySelector('input[data-env-val]')?.focus();
+            } else {
+                const blankRow = rows.find((r) =>
+                    r.querySelector('input[data-env-key]')?.value.trim() === ''
+                    && r.querySelector('input[data-env-val]')?.value === ''
+                    && r.dataset.keepExisting !== '1'
+                );
+                if (blankRow) {
+                    blankRow.remove();
+                }
+                addStdioEnvRow({ key, value: '', is_secret: isSec, has_value: false, preview: '' }, true);
+            }
+            return;
+        }
+        const toggleSecretBtn = e.target.closest('[data-toggle-env-vis]');
+        if (toggleSecretBtn) {
+            const valInp = toggleSecretBtn.closest('.env-row')?.querySelector('input[data-env-val]');
+            if (valInp) {
+                valInp.type = valInp.type === 'password' ? 'text' : 'password';
+                toggleSecretBtn.textContent = valInp.type === 'password' ? '👁' : '🙈';
+            }
+            return;
+        }
+        const removeEnvBtn = e.target.closest('[data-remove-env-row]');
+        if (removeEnvBtn) {
+            removeEnvBtn.closest('.env-row')?.remove();
+            return;
+        }
         const delUp = e.target.closest('[data-del-up]');
         if (delUp) {
             if (!confirm('Remove this upstream server from proxy config?')) return;
@@ -893,6 +980,127 @@ function renderMcpDashboard(array $bootstrapState): void
         } else if (el.dataset.loadComm) {
             try { const r = await apiCall('load_community_mcp', { folder: el.dataset.loadComm, enabled: el.checked }); stateData = r.state; renderAll(); toast(el.checked ? 'Loaded custom MCP' : 'Unloaded custom MCP'); }
             catch (err) { toast(err.message, 'err'); renderAll(); }
+        }
+    });
+
+    function isLikelySecretKey(key) {
+        return /(TOKEN|SECRET|PASSWORD|PASSWD|_PASS$|^PASS$|API_KEY|APIKEY|AUTH|PRIVATE_KEY|COOKIE|CREDENTIAL)/i.test(String(key || ''));
+    }
+
+    function addStdioEnvRow(item = {}, focusVal = false) {
+        const key = String(item.key || '');
+        const isSecret = item.is_secret !== undefined ? !!item.is_secret : isLikelySecretKey(key);
+        const hasValue = !!item.has_value;
+        const row = document.createElement('div');
+        row.className = 'env-row';
+        row.dataset.keepExisting = (isSecret && hasValue) ? '1' : '0';
+        const valPlaceholder = (isSecret && hasValue)
+            ? `${item.preview || '••••'} (leave blank to keep)`
+            : (isSecret ? 'Enter secret value...' : 'Value');
+        row.innerHTML = `
+            <input type="text" data-env-key placeholder="ENV_VAR_NAME" value="${esc(key)}" autocomplete="off">
+            <input type="${isSecret ? 'password' : 'text'}" data-env-val placeholder="${esc(valPlaceholder)}" value="${esc(isSecret ? '' : (item.value || ''))}" autocomplete="off">
+            <button class="btn btn-sm" type="button" data-toggle-env-vis title="Show/hide value" style="${isSecret ? '' : 'visibility:hidden;'}">👁</button>
+            <button class="btn btn-sm btn-danger" type="button" data-remove-env-row title="Remove variable">✕</button>
+        `;
+        const keyInp = row.querySelector('input[data-env-key]');
+        const valInp = row.querySelector('input[data-env-val]');
+        const visBtn = row.querySelector('[data-toggle-env-vis]');
+        keyInp.addEventListener('input', () => {
+            const sec = isLikelySecretKey(keyInp.value.trim());
+            if (sec && valInp.type === 'text' && visBtn.style.visibility === 'hidden') {
+                valInp.type = 'password';
+                visBtn.style.visibility = 'visible';
+                visBtn.textContent = '👁';
+            } else if (!sec && row.dataset.keepExisting !== '1') {
+                valInp.type = 'text';
+                visBtn.style.visibility = 'hidden';
+            }
+        });
+        $('stdioEnvRows').appendChild(row);
+        if (focusVal) {
+            (key ? valInp : keyInp).focus();
+        }
+    }
+
+    async function openStdioConfigModal(upId) {
+        const up = (stateData.upstreams || []).find((u) => u.id === upId);
+        if (!up) {
+            toast('Stdio server not found', 'err');
+            return;
+        }
+        $('stdioEditId').value = up.id;
+        $('stdioModalTitle').textContent = `Configure: ${up.name || up.id}`;
+        $('stdioModalCmd').textContent = up.command_preview || up.url || '';
+        $('stdioEditName').value = up.name || '';
+        $('stdioEditPrefix').value = up.prefix || '';
+        $('stdioEditPublic').checked = !!up.expose_in_public;
+        $('stdioEnvRows').innerHTML = '';
+        $('stdioEnvHints').innerHTML = '';
+        $('stdioEnvHintsWrap').style.display = 'none';
+
+        const items = up.env_items || [];
+        if (items.length > 0) {
+            items.forEach((it) => addStdioEnvRow(it, false));
+        } else {
+            addStdioEnvRow({}, false);
+        }
+
+        $('stdioConfigModal').classList.add('open');
+
+        try {
+            const res = await fetch(apiBase + '?ui_api=get_stdio_env_hints&id=' + encodeURIComponent(up.id), {
+                headers: { 'Accept': 'application/json', 'X-Santa-Dashboard': '1' },
+            });
+            const data = await res.json().catch(() => null);
+            if (data && data.ok && Array.isArray(data.hints) && data.hints.length > 0) {
+                $('stdioEnvHints').innerHTML = data.hints.map((h) =>
+                    `<button class="chip ${h.is_secret ? 'secret' : ''}" type="button" data-add-env-hint="${esc(h.key)}" data-hint-secret="${h.is_secret ? '1' : '0'}">+ ${esc(h.key)}</button>`
+                ).join('');
+                $('stdioEnvHintsWrap').style.display = 'block';
+            }
+        } catch (_) {}
+    }
+
+    $('btnAddEnvRow').addEventListener('click', () => addStdioEnvRow({}, true));
+    $('stdioModalClose').addEventListener('click', () => $('stdioConfigModal').classList.remove('open'));
+    $('stdioModalCancel').addEventListener('click', () => $('stdioConfigModal').classList.remove('open'));
+    $('stdioConfigForm').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = $('stdioSaveBtn');
+        const prev = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ Saving & Syncing...';
+        try {
+            const envItems = [];
+            $('stdioEnvRows').querySelectorAll('.env-row').forEach((row) => {
+                const key = row.querySelector('input[data-env-key]').value.trim();
+                const value = row.querySelector('input[data-env-val]').value;
+                if (key !== '') {
+                    envItems.push({
+                        key,
+                        value,
+                        keep_existing: row.dataset.keepExisting === '1' && value === '',
+                    });
+                }
+            });
+            const r = await apiCall('save_stdio_config', {
+                id: $('stdioEditId').value,
+                name: $('stdioEditName').value.trim(),
+                prefix: $('stdioEditPrefix').value.trim(),
+                expose_in_public: $('stdioEditPublic').checked,
+                env_items: envItems,
+                resync: true,
+            });
+            stateData = r.state;
+            renderAll();
+            $('stdioConfigModal').classList.remove('open');
+            toast(r.probe && r.probe.ok ? `Saved & online (${r.probe.tools.length} tools)` : (r.probe?.error ? `Saved (sync error: ${r.probe.error})` : 'Saved stdio config'), r.probe && !r.probe.ok ? 'err' : 'ok');
+        } catch (err) {
+            toast(err.message, 'err');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = prev;
         }
     });
 

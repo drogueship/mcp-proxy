@@ -413,6 +413,97 @@ function mcpRunGitCommand(array $args, string $cwd): array
     ];
 }
 
+function mcpDetectEnvVarHints(string $repoDir): array
+{
+    if ($repoDir === '' || !is_dir($repoDir)) {
+        return [];
+    }
+
+    $ignore = array_flip([
+        'PATH', 'HOME', 'USER', 'USERNAME', 'USERPROFILE', 'PYTHONPATH', 'PYTHONUTF8',
+        'PYTHONIOENCODING', 'TEMP', 'TMP', 'TMPDIR', 'PWD', 'SHELL', 'OS', 'COMSPEC',
+        'SYSTEMROOT', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'XDG_CONFIG_HOME',
+        'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'TERM', 'NODE_ENV', 'LANG', 'LC_ALL',
+        'CI', 'DEBUG', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'VIRTUAL_ENV',
+    ]);
+
+    $found = [];
+    $scanned = 0;
+
+    try {
+        $dirIt = new RecursiveDirectoryIterator($repoDir, FilesystemIterator::SKIP_DOTS);
+        $filter = new RecursiveCallbackFilterIterator($dirIt, static function ($current): bool {
+            $name = $current->getFilename();
+            if ($current->isDir()) {
+                return !in_array(strtolower($name), ['.git', '.venv', 'venv', 'node_modules', '__pycache__', 'dist', 'build', '.pytest_cache'], true);
+            }
+            return true;
+        });
+        $it = new RecursiveIteratorIterator($filter);
+        $it->setMaxDepth(3);
+
+        foreach ($it as $file) {
+            if ($scanned >= 30) {
+                break;
+            }
+            if (!$file->isFile()) {
+                continue;
+            }
+            $base = strtolower($file->getFilename());
+            $ext = strtolower($file->getExtension());
+            $isEnvExample = in_array($base, ['.env.example', '.env.sample', '.env.template'], true);
+            if (!$isEnvExample && !in_array($ext, ['py', 'js', 'ts', 'mjs', 'cjs'], true)) {
+                continue;
+            }
+            $scanned++;
+            $content = @file_get_contents($file->getPathname(), false, null, 0, 65536);
+            if (!is_string($content) || $content === '') {
+                continue;
+            }
+
+            if ($isEnvExample) {
+                if (preg_match_all('/^\s*([A-Z][A-Z0-9_]{2,})\s*=/m', $content, $m)) {
+                    foreach ($m[1] as $k) {
+                        if (!isset($ignore[$k])) {
+                            $found[$k] = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            $patterns = [
+                '/os\.getenv\(\s*[\'"]([A-Z][A-Z0-9_]{2,})[\'"]/',
+                '/os\.environ(?:\.get)?[\(\[]\s*[\'"]([A-Z][A-Z0-9_]{2,})[\'"]/',
+                '/process\.env\.([A-Z][A-Z0-9_]{2,})\b/',
+                '/process\.env\[\s*[\'"]([A-Z][A-Z0-9_]{2,})[\'"]\s*\]/',
+            ];
+            foreach ($patterns as $pat) {
+                if (preg_match_all($pat, $content, $m)) {
+                    foreach ($m[1] as $k) {
+                        if (!isset($ignore[$k])) {
+                            $found[$k] = true;
+                        }
+                    }
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        return [];
+    }
+
+    $keys = array_keys($found);
+    sort($keys);
+    $out = [];
+    foreach ($keys as $k) {
+        $out[] = [
+            'key' => $k,
+            'is_secret' => function_exists('mcpIsSecretEnvKey') ? mcpIsSecretEnvKey($k) : false,
+        ];
+    }
+    return $out;
+}
+
 function mcpSafeDeleteDirectory(string $targetDir, string $allowedParent): array
 {
     $realRoot = realpath($allowedParent);

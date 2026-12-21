@@ -234,6 +234,30 @@ if ($uiAction !== '') {
         exit;
     }
 
+    if ($uiAction === 'get_stdio_env_hints') {
+        if ($mode !== 'local') {
+            http_response_code(403);
+            echo json_encode(['ok' => false, 'error' => 'Only available in local mode.']);
+            exit;
+        }
+        $id = trim((string)($_GET['id'] ?? ''));
+        $matchedUp = null;
+        foreach ($proxyState['upstreams'] ?? [] as $u) {
+            if (($u['id'] ?? '') === $id && ($u['transport'] ?? 'http') === 'stdio') {
+                $matchedUp = $u;
+                break;
+            }
+        }
+        if ($matchedUp === null) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'error' => 'Stdio server not found.']);
+            exit;
+        }
+        $hints = mcpDetectEnvVarHints((string)($matchedUp['cwd'] ?? ''));
+        echo json_encode(['ok' => true, 'hints' => $hints], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
     if ($mode !== 'local') {
         http_response_code(403);
         echo json_encode(['ok' => false, 'error' => 'Configuration changes are only allowed in local mode (proxy.php).']);
@@ -444,7 +468,7 @@ if ($uiAction !== '') {
                 $upEntry['url'] = 'stdio://' . $inst['folder'];
                 $upEntry['command'] = $launch['command'];
                 $upEntry['cwd'] = $launch['cwd'];
-                $upEntry['env'] = $launch['env'];
+                $upEntry['env'] = mcpMergeStdioEnv($launch['env'], is_array($upEntry['env'] ?? null) ? $upEntry['env'] : []);
                 $upEntry['cache_server_id'] = $serverId;
                 $upEntry['notes'] = 'Installed from MCP Cache (' . $launch['command_preview'] . ')';
                 $upEntry['enabled'] = true;
@@ -565,7 +589,7 @@ if ($uiAction !== '') {
         $entry['url'] = 'stdio://' . $folder;
         $entry['command'] = $launch['command'];
         $entry['cwd'] = $launch['cwd'];
-        $entry['env'] = $launch['env'];
+        $entry['env'] = mcpMergeStdioEnv($launch['env'], is_array($entry['env'] ?? null) ? $entry['env'] : []);
         $entry['cache_server_id'] = $serverId;
         $entry['notes'] = 'Installed from MCP Cache (' . $launch['command_preview'] . ')';
         $entry['enabled'] = true;
@@ -737,6 +761,93 @@ if ($uiAction !== '') {
             $proxyState['upstreams'][] = $entry;
         }
 
+        mcpSaveState($proxyState);
+        echo json_encode([
+            'ok' => true,
+            'probe' => $probe,
+            'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode),
+        ], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    if ($uiAction === 'save_stdio_config') {
+        $id = trim((string)($body['id'] ?? ''));
+        $targetIdx = null;
+        foreach ($proxyState['upstreams'] as $idx => $u) {
+            if (($u['id'] ?? '') === $id && ($u['transport'] ?? 'http') === 'stdio') {
+                $targetIdx = $idx;
+                break;
+            }
+        }
+        if ($targetIdx === null) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'error' => 'Stdio server not found.']);
+            exit;
+        }
+
+        $entry = $proxyState['upstreams'][$targetIdx];
+        $name = trim((string)($body['name'] ?? ''));
+        if ($name !== '') {
+            $entry['name'] = $name;
+        }
+        if (array_key_exists('prefix', $body)) {
+            $entry['prefix'] = mcpSanitizePrefix((string)$body['prefix']);
+        }
+        if (array_key_exists('expose_in_public', $body)) {
+            $entry['expose_in_public'] = !empty($body['expose_in_public']);
+        }
+        if (array_key_exists('notes', $body)) {
+            $entry['notes'] = trim((string)$body['notes']);
+        }
+
+        $oldEnv = is_array($entry['env'] ?? null) ? $entry['env'] : [];
+        $newEnv = [];
+        if (isset($oldEnv['PYTHONPATH'])) {
+            $newEnv['PYTHONPATH'] = (string)$oldEnv['PYTHONPATH'];
+        }
+
+        $rawItems = is_array($body['env_items'] ?? null) ? $body['env_items'] : [];
+        foreach ($rawItems as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $k = trim((string)($item['key'] ?? ''));
+            if ($k === '') {
+                continue;
+            }
+            if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $k)) {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => "Invalid environment variable name '{$k}'. Use letters, digits, and underscores."]);
+                exit;
+            }
+            $val = (string)($item['value'] ?? '');
+            $keepExisting = !empty($item['keep_existing']);
+            if ($keepExisting && $val === '' && array_key_exists($k, $oldEnv)) {
+                $newEnv[$k] = (string)$oldEnv[$k];
+            } else {
+                $newEnv[$k] = $val;
+            }
+        }
+        $entry['env'] = $newEnv;
+
+        $probe = null;
+        $resync = !array_key_exists('resync', $body) || !empty($body['resync']);
+        if ($resync && !empty($entry['enabled'])) {
+            $probe = mcpProbeUpstream($entry, 20, $proxyHop);
+            $entry['last_checked'] = gmdate('c');
+            $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
+            if (!empty($probe['ok'])) {
+                $entry['last_status'] = 'online';
+                $entry['last_error'] = null;
+                $entry['server_info'] = $probe['server_info'];
+                $entry['cached_tools'] = $probe['tools'];
+            } else {
+                $entry['last_status'] = 'error';
+                $entry['last_error'] = $probe['error'];
+            }
+        }
+
+        $proxyState['upstreams'][$targetIdx] = $entry;
         mcpSaveState($proxyState);
         echo json_encode([
             'ok' => true,
@@ -973,7 +1084,7 @@ if ($uiAction !== '') {
         $entry['url'] = 'stdio://' . $folder;
         $entry['command'] = $launch['command'];
         $entry['cwd'] = $launch['cwd'];
-        $entry['env'] = $launch['env'];
+        $entry['env'] = mcpMergeStdioEnv($launch['env'], is_array($entry['env'] ?? null) ? $entry['env'] : []);
         $entry['community_folder'] = $folder;
         $entry['notes'] = 'Custom ' . strtoupper((string)$launch['runtime']) . ' MCP (' . $launch['command_preview'] . ')';
         $entry['enabled'] = true;

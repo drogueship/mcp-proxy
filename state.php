@@ -316,11 +316,42 @@ function mcpGenerateUpstreamId(string $prefix = 'up_'): string
     }
 }
 
+function mcpIsSecretEnvKey(string $key): bool
+{
+    return preg_match('/(TOKEN|SECRET|PASSWORD|PASSWD|_PASS$|^PASS$|API_KEY|APIKEY|AUTH|PRIVATE_KEY|COOKIE|CREDENTIAL)/i', $key) === 1;
+}
+
+function mcpMergeStdioEnv(array $launchEnv, array $existingEnv): array
+{
+    $merged = array_merge($launchEnv, $existingEnv);
+    if (isset($launchEnv['PYTHONPATH'])) {
+        $merged['PYTHONPATH'] = $launchEnv['PYTHONPATH'];
+    }
+    return $merged;
+}
+
 function mcpFormatUpstreamForUi(array $up): array
 {
     $auth = (string)($up['auth_header'] ?? '');
     $transport = (string)($up['transport'] ?? 'http');
     $cmdList = is_array($up['command'] ?? null) ? $up['command'] : [];
+    $rawEnv = is_array($up['env'] ?? null) ? $up['env'] : [];
+    $envItems = [];
+    foreach ($rawEnv as $k => $v) {
+        $key = trim((string)$k);
+        if ($key === '' || strcasecmp($key, 'PYTHONPATH') === 0) {
+            continue;
+        }
+        $val = (string)$v;
+        $isSecret = mcpIsSecretEnvKey($key);
+        $envItems[] = [
+            'key' => $key,
+            'value' => $isSecret ? '' : $val,
+            'is_secret' => $isSecret,
+            'has_value' => $val !== '',
+            'preview' => ($isSecret && $val !== '') ? (substr($val, 0, min(4, strlen($val))) . '••••') : $val,
+        ];
+    }
     return [
         'id' => (string)($up['id'] ?? ''),
         'name' => (string)($up['name'] ?? 'Upstream MCP'),
@@ -336,6 +367,8 @@ function mcpFormatUpstreamForUi(array $up): array
         'expose_in_public' => !empty($up['expose_in_public']),
         'has_auth' => $auth !== '',
         'auth_preview' => $auth !== '' ? (substr($auth, 0, 10) . '••••') : '',
+        'env_items' => $envItems,
+        'env_count' => count($envItems),
         'notes' => (string)($up['notes'] ?? ''),
         'server_info' => is_array($up['server_info'] ?? null) ? $up['server_info'] : null,
         'cached_tools' => is_array($up['cached_tools'] ?? null) ? $up['cached_tools'] : [],
