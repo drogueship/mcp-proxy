@@ -220,6 +220,12 @@ function renderMcpDashboard(array $bootstrapState): void
                     <button class="btn btn-primary" type="submit" id="cacheSubmitBtn" <?= $isLocal ? '' : 'disabled' ?>>➕ Connect Cache Catalog</button>
                 </form>
 
+                <div id="quickConnectWrap" style="margin-top:14px; padding-top:14px; border-top:1px solid var(--border); display:none;">
+                    <div style="font-size:0.82rem; font-weight:600; color:var(--text-muted); margin-bottom:6px;">Quick Connect</div>
+                    <div style="font-size:0.78rem; color:var(--text-dim); margin-bottom:9px;">Add the default community catalog (<code>drogueship/mcp-cache</code>) in one click. Nothing is installed until you choose a server.</div>
+                    <button class="btn btn-green btn-sm" type="button" data-quick-cache="official" style="width:100%; justify-content:center;" <?= $isLocal ? '' : 'disabled' ?>>⚡ Connect Official MCP Cache</button>
+                </div>
+
                 <div style="margin-top:18px; padding-top:14px; border-top:1px solid var(--border);">
                     <div style="font-size:0.82rem; font-weight:600; color:var(--text-muted); margin-bottom:8px;">Connected Cache Sources</div>
                     <div id="cacheSourcesList"></div>
@@ -408,13 +414,30 @@ function renderMcpDashboard(array $bootstrapState): void
         if (tourData) renderTour();
     }
 
+    const OFFICIAL_CACHE_URL = 'https://github.com/drogueship/mcp-cache';
+
+    function hasOfficialCache(sources) {
+        return (sources || []).some((src) => {
+            const norm = String(src.location || '').trim().toLowerCase().replace(/\.git$/i, '').replace(/\/+$/, '');
+            return norm === 'https://github.com/drogueship/mcp-cache' || norm === 'https://www.github.com/drogueship/mcp-cache';
+        });
+    }
+
     function renderCatalog() {
         const isLocal = stateData.mode === 'local';
         const sources = stateData.catalog_sources || [];
         const servers = stateData.catalog_servers || [];
+        const officialConnected = hasOfficialCache(sources);
+
+        $('quickConnectWrap').style.display = (!officialConnected && isLocal) ? 'block' : 'none';
+        const quickBtn = $('quickConnectWrap').querySelector('[data-quick-cache="official"]');
+        if (quickBtn) {
+            quickBtn.disabled = !isLocal;
+            quickBtn.textContent = '⚡ Connect Official MCP Cache';
+        }
 
         $('cacheSourcesList').innerHTML = sources.length === 0
-            ? '<div style="font-size:0.8rem; color:var(--text-dim);">No cache sources connected yet. Add an <code>mcp-cache</code> repo URL or local path above.</div>'
+            ? '<div style="font-size:0.8rem; color:var(--text-dim);">No cache sources connected yet. Use Quick Connect above or add any <code>mcp-cache</code> repo URL / local path.</div>'
             : sources.map((src) => `
                 <div class="item-card" style="padding:10px 12px; margin-bottom:8px;">
                     <div class="item-top">
@@ -440,12 +463,22 @@ function renderMcpDashboard(array $bootstrapState): void
         $('catalogCountBadge').textContent = `${filtered.length} available`;
 
         if (filtered.length === 0) {
-            $('catalogList').innerHTML = `
-                <div class="empty-box">
-                    <div style="font-size:1.7rem; margin-bottom:6px;">📦</div>
-                    <div style="font-weight:600; color:var(--text);">No installable MCP servers to display</div>
-                    <div style="font-size:0.84rem; margin-top:4px;">Connect an <code>mcp-cache</code> repo URL or local folder on the left (this proxy ships with zero bundled servers).</div>
-                </div>`;
+            if (sources.length === 0) {
+                $('catalogList').innerHTML = `
+                    <div class="empty-box">
+                        <div style="font-size:1.7rem; margin-bottom:6px;">📦</div>
+                        <div style="font-weight:600; color:var(--text);">No MCP Cache connected yet</div>
+                        <div style="font-size:0.84rem; margin-top:6px; max-width:520px; margin-left:auto; margin-right:auto;">This proxy starts clean with zero bundled servers. Connect the official <code>drogueship/mcp-cache</code> catalog in one click to browse installable MCP servers, or add your own repo/folder on the left.</div>
+                        ${isLocal ? `<div style="margin-top:14px;"><button class="btn btn-primary" type="button" data-quick-cache="official">⚡ Connect Official MCP Cache (drogueship/mcp-cache)</button></div>` : ''}
+                    </div>`;
+            } else {
+                $('catalogList').innerHTML = `
+                    <div class="empty-box">
+                        <div style="font-size:1.7rem; margin-bottom:6px;">📦</div>
+                        <div style="font-weight:600; color:var(--text);">No matching MCP servers found</div>
+                        <div style="font-size:0.84rem; margin-top:4px;">${q ? 'Try clearing your search filter.' : 'Connected cache source returned no servers.'}</div>
+                    </div>`;
+            }
             return;
         }
 
@@ -649,6 +682,10 @@ function renderMcpDashboard(array $bootstrapState): void
 
     $('cacheSourceForm').addEventListener('submit', async (e) => {
         e.preventDefault();
+        const btn = $('cacheSubmitBtn');
+        const prevText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '⏳ Connecting...';
         try {
             const r = await apiCall('add_cache_source', {
                 name: $('cacheName').value.trim(),
@@ -660,7 +697,12 @@ function renderMcpDashboard(array $bootstrapState): void
             $('cacheLocation').value = '';
             renderAll();
             toast(`Connected cache source (${r.discovered} servers discovered)`);
-        } catch (err) { toast(err.message, 'err'); }
+        } catch (err) {
+            toast(err.message, 'err');
+        } finally {
+            btn.disabled = stateData.mode !== 'local';
+            btn.textContent = prevText;
+        }
     });
 
     $('upstreamForm').addEventListener('submit', async (e) => {
@@ -709,6 +751,25 @@ function renderMcpDashboard(array $bootstrapState): void
         if (copyTarget) {
             navigator.clipboard.writeText($(copyTarget.dataset.copy).textContent);
             toast('Copied to clipboard');
+            return;
+        }
+        const quickCache = e.target.closest('[data-quick-cache="official"]');
+        if (quickCache) {
+            const allBtns = document.querySelectorAll('[data-quick-cache="official"]');
+            allBtns.forEach((b) => { b.disabled = true; b.textContent = '⏳ Connecting...'; });
+            try {
+                const r = await apiCall('add_cache_source', {
+                    name: 'Official MCP Cache',
+                    location: OFFICIAL_CACHE_URL,
+                    branch: 'main',
+                });
+                stateData = r.state;
+                renderAll();
+                toast(`Connected Official MCP Cache (${r.discovered} servers discovered)`);
+            } catch (err) {
+                toast(err.message, 'err');
+                renderAll();
+            }
             return;
         }
         const delSrc = e.target.closest('[data-del-source]');

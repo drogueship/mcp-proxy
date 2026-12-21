@@ -10,32 +10,33 @@
 
 declare(strict_types=1);
 
-function mcpHttpGetText(string $url, int $timeout = 10): array
+function mcpHttpGetViaCurl(string $url, int $timeout = 10): array
 {
-    if (function_exists('curl_init')) {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_MAXREDIRS => 4,
-            CURLOPT_TIMEOUT => $timeout,
-            CURLOPT_CONNECTTIMEOUT => min($timeout, 6),
-            CURLOPT_HTTPHEADER => ['Accept: application/json', 'User-Agent: MCP-Proxy/3.0'],
-        ]);
-        $body = curl_exec($ch);
-        $errNo = curl_errno($ch);
-        $errMsg = curl_error($ch);
-        $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-        if ($errNo !== 0 || $body === false) {
-            return ['ok' => false, 'status' => $status, 'error' => $errMsg ?: 'HTTP GET failed'];
-        }
-        if ($status >= 400) {
-            return ['ok' => false, 'status' => $status, 'error' => "HTTP {$status} fetching {$url}"];
-        }
-        return ['ok' => true, 'status' => $status, 'body' => (string)$body];
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => true,
+        CURLOPT_MAXREDIRS => 4,
+        CURLOPT_TIMEOUT => $timeout,
+        CURLOPT_CONNECTTIMEOUT => min($timeout, 6),
+        CURLOPT_HTTPHEADER => ['Accept: application/json', 'User-Agent: MCP-Proxy/3.0'],
+    ]);
+    $body = curl_exec($ch);
+    $errNo = curl_errno($ch);
+    $errMsg = curl_error($ch);
+    $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($errNo !== 0 || $body === false) {
+        return ['ok' => false, 'status' => $status, 'error' => $errMsg ?: "Failed to fetch {$url}"];
     }
+    if ($status >= 400) {
+        return ['ok' => false, 'status' => $status, 'error' => "HTTP {$status} fetching {$url}"];
+    }
+    return ['ok' => true, 'status' => $status, 'body' => (string)$body];
+}
 
+function mcpHttpGetViaPhpStream(string $url, int $timeout = 10): array
+{
     $ctx = stream_context_create([
         'http' => [
             'method' => 'GET',
@@ -44,11 +45,171 @@ function mcpHttpGetText(string $url, int $timeout = 10): array
             'ignore_errors' => true,
         ],
     ]);
-    $body = @file_get_contents($url, false, $ctx);
-    if ($body === false) {
-        return ['ok' => false, 'status' => 0, 'error' => "Failed to fetch {$url}"];
+
+    $errStr = '';
+    set_error_handler(static function (int $errno, string $msg) use (&$errStr): bool {
+        $errStr = $msg;
+        return true;
+    });
+    $body = file_get_contents($url, false, $ctx);
+    restore_error_handler();
+
+    $status = 0;
+    foreach ($http_response_header ?? [] as $line) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#i', $line, $m)) {
+            $status = (int)$m[1];
+        }
     }
-    return ['ok' => true, 'status' => 200, 'body' => (string)$body];
+
+    if ($body === false) {
+        return ['ok' => false, 'status' => $status, 'error' => $errStr !== '' ? $errStr : "Failed to fetch {$url}"];
+    }
+    if ($status >= 400) {
+        return ['ok' => false, 'status' => $status, 'error' => "HTTP {$status} fetching {$url}"];
+    }
+    return ['ok' => true, 'status' => $status ?: 200, 'body' => (string)$body];
+}
+
+function mcpHttpGetViaPython(string $url, int $timeout = 10): array
+{
+    $pythonBin = getenv('MCP_PYTHON_BIN') ?: getenv('SANTA_PYTHON_BIN') ?: (PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3');
+    $payloadB64 = base64_encode(json_encode([
+        'url' => $url,
+        'timeout' => $timeout,
+    ], JSON_UNESCAPED_SLASHES));
+
+    $py = <<<'PY'
+import base64, json, sys, urllib.request, urllib.error
+d = json.loads(base64.b64decode(sys.argv[1]))
+req = urllib.request.Request(
+    d["url"],
+    headers={"Accept": "application/json", "User-Agent": "MCP-Proxy/3.0"},
+    method="GET",
+)
+try:
+    with urllib.request.urlopen(req, timeout=float(d["timeout"])) as resp:
+        body = resp.read().decode("utf-8", errors="replace")
+        print(json.dumps({"ok": True, "status": resp.status, "body": body}))
+except urllib.error.HTTPError as e:
+    print(json.dumps({"ok": False, "status": e.code, "error": f"HTTP {e.code} fetching {d['url']}"}))
+except Exception as e:
+    print(json.dumps({"ok": False, "status": 0, "error": str(e)}))
+PY;
+
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ];
+    $proc = @proc_open([$pythonBin, '-X', 'utf8', '-c', $py, $payloadB64], $descriptors, $pipes, __DIR__);
+    if (!is_resource($proc)) {
+        return ['ok' => false, 'status' => 0, 'spawn_failed' => true, 'error' => 'Failed to start Python HTTP helper.'];
+    }
+    fclose($pipes[0]);
+    $stdout = stream_get_contents($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($proc);
+
+    $decoded = json_decode(trim((string)$stdout), true);
+    if (!is_array($decoded)) {
+        return [
+            'ok' => false,
+            'status' => 0,
+            'spawn_failed' => true,
+            'error' => trim((string)$stderr) ?: "Failed to fetch {$url}",
+        ];
+    }
+    return $decoded;
+}
+
+function mcpHttpGetViaCurlCli(string $url, int $timeout = 10): array
+{
+    $curlBin = PHP_OS_FAMILY === 'Windows' ? 'curl.exe' : 'curl';
+    $cmd = [
+        $curlBin,
+        '-sSL',
+        '--max-time', (string)$timeout,
+        '--connect-timeout', (string)min($timeout, 6),
+        '-H', 'Accept: application/json',
+        '-H', 'User-Agent: MCP-Proxy/3.0',
+        '-w', "\n%{http_code}",
+        $url,
+    ];
+    $descriptors = [
+        0 => ['pipe', 'r'],
+        1 => ['pipe', 'w'],
+        2 => ['pipe', 'w'],
+    ];
+    $proc = @proc_open($cmd, $descriptors, $pipes, __DIR__);
+    if (!is_resource($proc)) {
+        return ['ok' => false, 'status' => 0, 'error' => 'Failed to start curl CLI helper.'];
+    }
+    fclose($pipes[0]);
+    $stdout = (string)stream_get_contents($pipes[1]);
+    $stderr = trim((string)stream_get_contents($pipes[2]));
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $code = proc_close($proc);
+
+    if ($code !== 0) {
+        return ['ok' => false, 'status' => 0, 'error' => $stderr !== '' ? $stderr : "Failed to fetch {$url}"];
+    }
+
+    $pos = strrpos($stdout, "\n");
+    if ($pos === false) {
+        return ['ok' => false, 'status' => 0, 'error' => "Failed to parse HTTP status fetching {$url}"];
+    }
+    $body = substr($stdout, 0, $pos);
+    $status = (int)trim(substr($stdout, $pos + 1));
+    if ($status >= 400) {
+        return ['ok' => false, 'status' => $status, 'error' => "HTTP {$status} fetching {$url}"];
+    }
+    return ['ok' => true, 'status' => $status ?: 200, 'body' => $body];
+}
+
+function mcpHttpGetText(string $url, int $timeout = 10): array
+{
+    $scheme = strtolower((string)parse_url($url, PHP_URL_SCHEME));
+    $primaryErr = null;
+
+    if (function_exists('curl_init')) {
+        $res = mcpHttpGetViaCurl($url, $timeout);
+        if ($res['ok'] || (int)($res['status'] ?? 0) >= 400) {
+            return $res;
+        }
+        $primaryErr = $res;
+    } else {
+        $wrappers = stream_get_wrappers();
+        if ($scheme === 'http' || ($scheme === 'https' && in_array('https', $wrappers, true))) {
+            $res = mcpHttpGetViaPhpStream($url, $timeout);
+            if ($res['ok'] || (int)($res['status'] ?? 0) >= 400) {
+                return $res;
+            }
+            $primaryErr = $res;
+        }
+    }
+
+    // Automatic Python urllib.request fallback (e.g. Windows PHP without curl/openssl or CA bundle)
+    $pyRes = mcpHttpGetViaPython($url, $timeout);
+    if ($pyRes['ok'] || (int)($pyRes['status'] ?? 0) >= 400) {
+        return $pyRes;
+    }
+
+    // Last-resort curl CLI fallback when Python is unavailable
+    if (!empty($pyRes['spawn_failed'])) {
+        $cliRes = mcpHttpGetViaCurlCli($url, $timeout);
+        if ($cliRes['ok'] || (int)($cliRes['status'] ?? 0) >= 400) {
+            return $cliRes;
+        }
+    }
+
+    return $primaryErr ?? [
+        'ok' => false,
+        'status' => (int)($pyRes['status'] ?? 0),
+        'error' => (string)($pyRes['error'] ?? "Failed to fetch {$url}"),
+    ];
 }
 
 function mcpCopyDirectoryRecursive(string $src, string $dst): void
@@ -132,14 +293,18 @@ function mcpResolveCatalogSource(string $location, string $branch = 'main'): arr
     }
 
     // 3. GitHub repo URL -> derive raw catalog.json URL
-    if (preg_match('#^https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$#i', $loc, $m)) {
+    if (preg_match('#^https?://(?:www\.)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$#i', $loc, $m)) {
         $owner = $m[1];
         $repo = $m[2];
+        $fallbackBranch = $branch === 'main' ? 'master' : ($branch === 'master' ? 'main' : '');
         return [
             'ok' => true,
             'kind' => 'remote',
             'catalog_url' => "https://raw.githubusercontent.com/{$owner}/{$repo}/{$branch}/catalog.json",
-            'fallback_catalog_url' => "https://raw.githubusercontent.com/{$owner}/{$repo}/master/catalog.json",
+            'fallback_branch' => $fallbackBranch,
+            'fallback_catalog_url' => $fallbackBranch !== ''
+                ? "https://raw.githubusercontent.com/{$owner}/{$repo}/{$fallbackBranch}/catalog.json"
+                : '',
             'git_url' => "https://github.com/{$owner}/{$repo}.git",
             'branch' => $branch,
         ];
@@ -171,8 +336,14 @@ function mcpLoadCatalogFromSource(array $source): array
         $rawJson = $raw;
     } elseif ($resolved['kind'] === 'remote') {
         $res = mcpHttpGetText($resolved['catalog_url'], 10);
-        if (!$res['ok'] && !empty($resolved['fallback_catalog_url'])) {
-            $res = mcpHttpGetText($resolved['fallback_catalog_url'], 10);
+        if (!$res['ok'] && (int)($res['status'] ?? 0) === 404 && !empty($resolved['fallback_catalog_url'])) {
+            $fallbackRes = mcpHttpGetText($resolved['fallback_catalog_url'], 10);
+            if ($fallbackRes['ok']) {
+                $res = $fallbackRes;
+                if (!empty($resolved['fallback_branch'])) {
+                    $resolved['branch'] = $resolved['fallback_branch'];
+                }
+            }
         }
         if (!$res['ok']) {
             return ['ok' => false, 'error' => $res['error'] ?? 'Failed to fetch remote catalog.json', 'servers' => []];
@@ -326,9 +497,15 @@ function mcpInstallServerFromCatalog(array $serverEntry, string $installRoot): a
         $installRoot
     );
     if (!$clone['ok']) {
+        if (is_dir($tmpDir)) {
+            mcpSafeDeleteDirectory($tmpDir, $installRoot);
+        }
         // Fallback: plain shallow clone without partial/sparse flags
         $clone = mcpRunGitCommand(['clone', '--depth', '1', $val['url'], $tmpDir], $installRoot);
         if (!$clone['ok']) {
+            if (is_dir($tmpDir)) {
+                mcpSafeDeleteDirectory($tmpDir, $installRoot);
+            }
             return ['ok' => false, 'error' => 'git clone failed: ' . $clone['output']];
         }
     } else {

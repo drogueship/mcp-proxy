@@ -316,6 +316,16 @@ if ($uiAction !== '') {
             echo json_encode(['ok' => false, 'error' => 'Cache repo URL or local directory path is required.']);
             exit;
         }
+        $normLoc = rtrim(strtolower(preg_replace('/\.git$/i', '', $location) ?? $location), '/\\');
+        foreach ($proxyState['cache_sources'] ?? [] as $existingSrc) {
+            $exLoc = trim((string)($existingSrc['location'] ?? ''));
+            $exNorm = rtrim(strtolower(preg_replace('/\.git$/i', '', $exLoc) ?? $exLoc), '/\\');
+            if ($exNorm === $normLoc) {
+                http_response_code(409);
+                echo json_encode(['ok' => false, 'error' => 'That MCP cache source is already connected.']);
+                exit;
+            }
+        }
         $entry = [
             'id' => mcpGenerateUpstreamId('cache_'),
             'name' => $name !== '' ? $name : basename(rtrim($location, '/\\')),
