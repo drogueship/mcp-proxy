@@ -129,11 +129,30 @@ function Refresh-SessionPath {
 }
 
 function Invoke-RemotePs1([string]$Url) {
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-Expression (Invoke-RestMethod -Uri '$Url')"
-    $ok = ($LASTEXITCODE -eq 0)
-    Refresh-SessionPath
-    return $ok
+    $tempScript = Join-Path $env:TEMP ("remote-install-" + [guid]::NewGuid().ToString("N") + ".ps1")
+    try {
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $tempScript -Headers $HttpHeaders -UseBasicParsing
+            $bytes = [System.IO.File]::ReadAllBytes($tempScript)
+            $scriptText = (New-Object System.Text.UTF8Encoding($false)).GetString($bytes).TrimStart([char]0xFEFF)
+            # Re-save with UTF-8 BOM so Windows PowerShell 5.1 parses Unicode output/symbols cleanly
+            [System.IO.File]::WriteAllText($tempScript, $scriptText, (New-Object System.Text.UTF8Encoding($true)))
+        } catch {
+            Write-Warn "Failed to download $Url`: $($_.Exception.Message)"
+            return $false
+        }
+
+        # Run attached to the current console so child output/progress streams live
+        # and does not pollute this function's boolean return value.
+        $proc = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$tempScript`"") `
+            -NoNewWindow -Wait -PassThru
+        $ok = ($proc.ExitCode -eq 0)
+        Refresh-SessionPath
+        return $ok
+    } finally {
+        Remove-Item -Path $tempScript -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function ConvertTo-OrderedMap($InputObject) {

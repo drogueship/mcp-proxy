@@ -100,14 +100,37 @@ refresh_path() {
 run_remote_sh() {
     local url="$1"
     local shell_bin="${2:-bash}"
+    local tmp_script
+    tmp_script="$(mktemp)"
+
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" | "$shell_bin"
+        if ! curl -fsSL "$url" -o "$tmp_script"; then
+            rm -f "$tmp_script"
+            return 1
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$url" | "$shell_bin"
+        if ! wget -qO "$tmp_script" "$url"; then
+            rm -f "$tmp_script"
+            return 1
+        fi
     else
+        rm -f "$tmp_script"
         err "Neither curl nor wget is available to fetch $url"
         return 1
     fi
+
+    # Run with stdout/stderr attached directly to the terminal so child output/progress
+    # streams live, while keeping stdin safe when install.sh itself is piped via curl|bash.
+    local rc=0
+    if [[ -t 0 ]]; then
+        "$shell_bin" "$tmp_script" || rc=$?
+    elif [[ -r /dev/tty ]]; then
+        "$shell_bin" "$tmp_script" </dev/tty || rc=$?
+    else
+        "$shell_bin" "$tmp_script" </dev/null || rc=$?
+    fi
+    rm -f "$tmp_script"
+    return "$rc"
 }
 
 # Safe JSON merger using PHP (guaranteed installed) so jq/python packages aren't required
