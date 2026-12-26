@@ -10,6 +10,7 @@ Windows users will require PHP and Python, installers can be found online or via
 - **MCP Cache Catalog Installer (`catalog.php`)** — Point the dashboard at an `mcp-cache` GitHub URL, raw `catalog.json` URL, or local checkout folder to browse, install (via `git sparse-checkout` or local copy), build isolated `.venv` environments, and toggle individual MCP servers.
 - **Upstream HTTP/SSE & Stdio Routing (`upstream_client.php` + `stdio_bridge.py`)** — Discovers tools via `initialize` -> `tools/list`, prevents name collisions via prefixes, handles both `application/json` and `text/event-stream`, and routes live `tools/call` requests with proxy loop protection (`X-Santa-Proxy-Hop`).
 - **Lazy Discovery ("See More") Mode** — Toggle between Full tool lists and Compact mode (`mcp_discover_tools` + `mcp_call_tool`) to keep LLM context lean across many servers.
+- **Web Access Padlock (Optional Login)** — Click the **Add Lock / Padlock** button in the dashboard top bar to add users with PHP `password_hash()` / `password_verify()` (including random password and hash generation) and lock the browser control panel without disrupting loopback MCP JSON-RPC clients.
 - **Local & Public Modes** — `proxy.php` enforces loopback-only (`127.0.0.1` / `::1`); `public.php` requires Bearer token auth (`MCP_PROXY_TOKEN`) and only exposes upstreams explicitly marked *Expose in Public Mode*.
 
 ## Quick Start

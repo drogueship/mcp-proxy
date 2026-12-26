@@ -2,6 +2,8 @@ proxy_state.json
 proxy_state.json.tmp.*
 installed_mcps/*
 !installed_mcps/.gitkeep
+.venv/
+venv/
 *.log
 __pycache__/
 *.py[cod]

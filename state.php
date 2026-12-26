@@ -28,6 +28,70 @@ function mcpInstalledRoot(): string
     return $dir;
 }
 
+function mcpDefaultWebAuth(): array
+{
+    return [
+        'enabled' => false,
+        'users' => [],
+    ];
+}
+
+function mcpNormalizeWebAuth($raw): array
+{
+    $default = mcpDefaultWebAuth();
+    if (!is_array($raw)) {
+        return $default;
+    }
+    $users = [];
+    $rawUsers = is_array($raw['users'] ?? null) ? $raw['users'] : [];
+    foreach ($rawUsers as $username => $entry) {
+        $u = trim((string)$username);
+        if ($u === '') {
+            continue;
+        }
+        if (is_string($entry) && $entry !== '') {
+            $users[$u] = [
+                'hash' => $entry,
+                'created_at' => gmdate('c'),
+            ];
+        } elseif (is_array($entry) && !empty($entry['hash']) && is_string($entry['hash'])) {
+            $users[$u] = [
+                'hash' => $entry['hash'],
+                'created_at' => is_string($entry['created_at'] ?? null) && $entry['created_at'] !== ''
+                    ? $entry['created_at']
+                    : gmdate('c'),
+            ];
+        }
+    }
+    return [
+        'enabled' => !empty($raw['enabled']) && !empty($users),
+        'users' => $users,
+    ];
+}
+
+function mcpFormatWebAuthForUi(array $state, ?string $loggedInUser = null): array
+{
+    $auth = mcpNormalizeWebAuth($state['web_auth'] ?? null);
+    $usersUi = [];
+    foreach ($auth['users'] as $username => $entry) {
+        $hash = (string)($entry['hash'] ?? '');
+        $preview = strlen($hash) > 14
+            ? (substr($hash, 0, 10) . '••••' . substr($hash, -4))
+            : '••••';
+        $usersUi[] = [
+            'username' => (string)$username,
+            'hash_preview' => $preview,
+            'created_at' => (string)($entry['created_at'] ?? ''),
+        ];
+    }
+    return [
+        'enabled' => $auth['enabled'],
+        'user_count' => count($usersUi),
+        'logged_in_user' => $loggedInUser,
+        'users' => $usersUi,
+    ];
+}
+
 function mcpDefaultOnboarding(): array
 {
     return [
@@ -194,6 +258,7 @@ function mcpDefaultState(): array
         'community_mcps' => [],
         'blocklist' => [],
         'onboarding' => mcpDefaultOnboarding(),
+        'web_auth' => mcpDefaultWebAuth(),
         'updated_at' => gmdate('c'),
     ];
 }
@@ -229,6 +294,7 @@ function mcpLoadState(): array
     $state['community_mcps'] = is_array($state['community_mcps'] ?? null) ? array_values($state['community_mcps']) : [];
     $state['blocklist'] = is_array($state['blocklist'] ?? null) ? array_values($state['blocklist']) : [];
     $state['onboarding'] = mcpNormalizeOnboarding($state['onboarding'] ?? null);
+    $state['web_auth'] = mcpNormalizeWebAuth($state['web_auth'] ?? null);
 
     return $state;
 }
@@ -246,6 +312,7 @@ function mcpSaveState(array $state): bool
     $state['community_mcps'] = array_values(is_array($state['community_mcps'] ?? null) ? $state['community_mcps'] : []);
     $state['blocklist'] = array_values(is_array($state['blocklist'] ?? null) ? $state['blocklist'] : []);
     $state['onboarding'] = mcpNormalizeOnboarding($state['onboarding'] ?? null);
+    $state['web_auth'] = mcpNormalizeWebAuth($state['web_auth'] ?? null);
 
     $json = json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
     if ($json === false) {

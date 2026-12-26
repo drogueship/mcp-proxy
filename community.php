@@ -167,9 +167,14 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
     ) {
         $venvPy = mcpVenvPythonPath($repoDir);
         $hasVenv = is_file($venvPy);
+        $sharedVenvPy = mcpVenvPythonPath(__DIR__);
+        $hasSharedVenv = is_file($sharedVenvPy);
         $pyBin = $hasVenv
             ? $venvPy
-            : (getenv('MCP_PYTHON_BIN') ?: getenv('SANTA_PYTHON_BIN') ?: (PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3'));
+            : ($hasSharedVenv
+                ? $sharedVenvPy
+                : (getenv('MCP_PYTHON_BIN') ?: getenv('SANTA_PYTHON_BIN') ?: (PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3')));
+        $pyLabel = $hasVenv ? '.venv/python' : ($hasSharedVenv ? 'shared .venv/python' : 'python');
 
         $env = $extraEnv;
         $pyPaths = [];
@@ -185,7 +190,7 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
             $mod = $m[1];
             $fn = $m[2];
             $command = [$pyBin, '-c', "from {$mod} import {$fn}; {$fn}()"];
-            $preview = ($hasVenv ? '.venv/python' : 'python') . " -c \"from {$mod} import {$fn}; {$fn}()\"";
+            $preview = $pyLabel . " -c \"from {$mod} import {$fn}; {$fn}()\"";
         }
         if (empty($command) && is_file($pyproject)) {
             $raw = (string)@file_get_contents($pyproject);
@@ -193,7 +198,7 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
                 $mod = $m[1];
                 $fn = $m[2];
                 $command = [$pyBin, '-c', "from {$mod} import {$fn}; {$fn}()"];
-                $preview = ($hasVenv ? '.venv/python' : 'python') . " -c \"from {$mod} import {$fn}; {$fn}()\"";
+                $preview = $pyLabel . " -c \"from {$mod} import {$fn}; {$fn}()\"";
             }
         }
         if (empty($command)) {
@@ -201,7 +206,7 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
                 $p = $repoDir . DIRECTORY_SEPARATOR . $cand;
                 if (is_file($p)) {
                     $command = [$pyBin, $p];
-                    $preview = ($hasVenv ? '.venv/python ' : 'python ') . $cand;
+                    $preview = $pyLabel . ' ' . $cand;
                     break;
                 }
             }
@@ -214,8 +219,8 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
             'command_preview' => $preview,
             'cwd' => $repoDir,
             'env' => $env,
-            'ready' => !empty($command) && $hasVenv,
-            'needs_setup' => !$hasVenv,
+            'ready' => !empty($command) && ($hasVenv || $hasSharedVenv),
+            'needs_setup' => !($hasVenv || $hasSharedVenv),
             'setup_hint' => is_file($pyproject) ? 'python -m venv .venv && pip install -e .' : 'python -m venv .venv && pip install -r requirements.txt',
         ];
     }
@@ -234,45 +239,100 @@ function mcpDetectStdioLaunch(string $repoDir, ?string $preferredEntrypoint = nu
     ];
 }
 
-function mcpRunProcess(array $cmd, string $cwd): array
+function mcpRunProcess(array $cmd, string $cwd, int $timeoutSec = 120): array
 {
+    // Redirect stdout & stderr to temp files instead of pipes to eliminate
+    // Windows 4KB pipe-buffer deadlocks (e.g. pip/npm writing to both streams).
+    $tmpDir = sys_get_temp_dir();
+    $tag = 'mcp_proc_' . getmypid() . '_' . mt_rand(10000, 99999);
+    $outFile = $tmpDir . DIRECTORY_SEPARATOR . $tag . '.out';
+    $errFile = $tmpDir . DIRECTORY_SEPARATOR . $tag . '.err';
+    $nullFile = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+
     $descriptors = [
-        0 => ['pipe', 'r'],
-        1 => ['pipe', 'w'],
-        2 => ['pipe', 'w'],
+        0 => ['file', $nullFile, 'r'],
+        1 => ['file', $outFile, 'w'],
+        2 => ['file', $errFile, 'w'],
     ];
+
     $proc = @proc_open($cmd, $descriptors, $pipes, $cwd);
     if (!is_resource($proc)) {
+        @unlink($outFile);
+        @unlink($errFile);
         return ['ok' => false, 'exit_code' => -1, 'output' => 'Failed to start: ' . implode(' ', $cmd)];
     }
-    fclose($pipes[0]);
-    $stdout = stream_get_contents($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    $code = proc_close($proc);
+
+    $deadline = microtime(true) + max(5, $timeoutSec);
+    $timedOut = false;
+    $exitCode = -1;
+
+    while (true) {
+        $status = proc_get_status($proc);
+        if (!is_array($status) || empty($status['running'])) {
+            if (is_array($status) && isset($status['exitcode']) && (int)$status['exitcode'] !== -1) {
+                $exitCode = (int)$status['exitcode'];
+            }
+            break;
+        }
+        if (microtime(true) >= $deadline) {
+            $timedOut = true;
+            $pid = (int)($status['pid'] ?? 0);
+            if ($pid > 0) {
+                if (PHP_OS_FAMILY === 'Windows') {
+                    @exec('taskkill /PID ' . $pid . ' /T /F 2>NUL');
+                } else {
+                    @exec('pkill -P ' . $pid . ' 2>/dev/null; kill -9 ' . $pid . ' 2>/dev/null');
+                }
+            }
+            @proc_terminate($proc);
+            break;
+        }
+        usleep(100000); // 100ms
+    }
+
+    $closedCode = proc_close($proc);
+    if ($exitCode === -1 && $closedCode !== -1) {
+        $exitCode = $closedCode;
+    }
+
+    $stdout = is_file($outFile) ? (string)@file_get_contents($outFile) : '';
+    $stderr = is_file($errFile) ? (string)@file_get_contents($errFile) : '';
+    @unlink($outFile);
+    @unlink($errFile);
+
     $combined = trim($stdout . ($stderr !== '' ? "\n" . $stderr : ''));
+    if ($timedOut) {
+        $combined = "Command timed out after {$timeoutSec}s: " . implode(' ', $cmd)
+            . ($combined !== '' ? "\n" . $combined : '');
+        return [
+            'ok' => false,
+            'exit_code' => 124,
+            'timed_out' => true,
+            'output' => strlen($combined) > 3000 ? substr($combined, -3000) : $combined,
+        ];
+    }
+
     return [
-        'ok' => $code === 0,
-        'exit_code' => $code,
+        'ok' => $exitCode === 0,
+        'exit_code' => $exitCode,
         'output' => strlen($combined) > 3000 ? substr($combined, -3000) : $combined,
     ];
 }
 
-function mcpSetupInstalledRepo(string $repoDir): array
+function mcpSetupInstalledRepo(string $repoDir, bool $forcePerServerVenv = false): array
 {
     $launch = mcpDetectStdioLaunch($repoDir);
     $runtime = $launch['runtime'];
 
     if ($runtime === 'node') {
         $npmBin = PHP_OS_FAMILY === 'Windows' ? 'npm.cmd' : 'npm';
-        $r1 = mcpRunProcess([$npmBin, 'install'], $repoDir);
+        $r1 = mcpRunProcess([$npmBin, 'install', '--no-audit', '--no-fund'], $repoDir, 180);
         if (!$r1['ok']) {
             return ['ok' => false, 'step' => 'npm install', 'output' => $r1['output']];
         }
         $pkg = json_decode((string)@file_get_contents($repoDir . DIRECTORY_SEPARATOR . 'package.json'), true);
         if (is_array($pkg) && !empty($pkg['scripts']['build'])) {
-            $r2 = mcpRunProcess([$npmBin, 'run', 'build'], $repoDir);
+            $r2 = mcpRunProcess([$npmBin, 'run', 'build'], $repoDir, 180);
             if (!$r2['ok']) {
                 return ['ok' => false, 'step' => 'npm run build', 'output' => $r2['output']];
             }
@@ -283,30 +343,44 @@ function mcpSetupInstalledRepo(string $repoDir): array
 
     if ($runtime === 'python') {
         $sysPy = getenv('MCP_PYTHON_BIN') ?: getenv('SANTA_PYTHON_BIN') ?: (PHP_OS_FAMILY === 'Windows' ? 'python' : 'python3');
-        $venvPy = mcpVenvPythonPath($repoDir);
+        $useShared = !$forcePerServerVenv && !is_file(mcpVenvPythonPath($repoDir));
+        $venvRoot = $useShared ? __DIR__ : $repoDir;
+        $venvPy = mcpVenvPythonPath($venvRoot);
+        $venvLabel = $useShared ? 'shared .venv' : '.venv';
+
         if (!is_file($venvPy)) {
-            $rVenv = mcpRunProcess([$sysPy, '-m', 'venv', '.venv'], $repoDir);
+            $rVenv = mcpRunProcess([$sysPy, '-m', 'venv', '.venv'], $venvRoot, 90);
             if (!$rVenv['ok']) {
-                return ['ok' => false, 'step' => 'python -m venv .venv', 'output' => $rVenv['output']];
+                return ['ok' => false, 'step' => "{$venvLabel}: python -m venv .venv", 'output' => $rVenv['output']];
             }
         }
+
+        $pipBase = [$venvPy, '-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--progress-bar', 'off', '--prefer-binary'];
+
         if (is_file($repoDir . DIRECTORY_SEPARATOR . 'pyproject.toml')) {
-            $rPip = mcpRunProcess([$venvPy, '-m', 'pip', 'install', '-e', '.'], $repoDir);
+            $rPip = mcpRunProcess(array_merge($pipBase, ['-e', '.']), $repoDir, 180);
+            if (!$rPip['ok'] && $useShared) {
+                // Retry in isolated per-server .venv if shared venv hit a conflict
+                return mcpSetupInstalledRepo($repoDir, true);
+            }
             return [
                 'ok' => $rPip['ok'],
-                'step' => '.venv pip install -e .',
-                'output' => $rPip['output'] ?: ($rPip['ok'] ? 'Installed into .venv.' : 'pip install failed.'),
+                'step' => "{$venvLabel} pip install -e .",
+                'output' => $rPip['output'] ?: ($rPip['ok'] ? "Installed into {$venvLabel}." : 'pip install failed.'),
             ];
         }
         if (is_file($repoDir . DIRECTORY_SEPARATOR . 'requirements.txt')) {
-            $rPip = mcpRunProcess([$venvPy, '-m', 'pip', 'install', '-r', 'requirements.txt'], $repoDir);
+            $rPip = mcpRunProcess(array_merge($pipBase, ['-r', 'requirements.txt']), $repoDir, 180);
+            if (!$rPip['ok'] && $useShared) {
+                return mcpSetupInstalledRepo($repoDir, true);
+            }
             return [
                 'ok' => $rPip['ok'],
-                'step' => '.venv pip install -r requirements.txt',
-                'output' => $rPip['output'] ?: ($rPip['ok'] ? 'Installed requirements into .venv.' : 'pip install failed.'),
+                'step' => "{$venvLabel} pip install -r requirements.txt",
+                'output' => $rPip['output'] ?: ($rPip['ok'] ? "Installed requirements into {$venvLabel}." : 'pip install failed.'),
             ];
         }
-        return ['ok' => true, 'step' => 'python -m venv .venv', 'output' => 'Virtualenv ready.'];
+        return ['ok' => true, 'step' => "{$venvLabel} ready", 'output' => 'Virtualenv ready.'];
     }
 
     return [
@@ -388,29 +462,11 @@ function mcpListCommunityMcps(array $state, string $installRoot): array
 
 function mcpRunGitCommand(array $args, string $cwd): array
 {
-    $cmd = array_merge(['git'], $args);
-    $descriptors = [
-        0 => ['pipe', 'r'],
-        1 => ['pipe', 'w'],
-        2 => ['pipe', 'w'],
-    ];
-    $proc = @proc_open($cmd, $descriptors, $pipes, $cwd);
-    if (!is_resource($proc)) {
-        return ['ok' => false, 'output' => 'Failed to start git process. Is git installed on PATH?'];
+    $res = mcpRunProcess(array_merge(['git'], $args), $cwd, 90);
+    if ($res['output'] === '') {
+        $res['output'] = $res['ok'] ? 'OK' : ("git exited with code " . (int)($res['exit_code'] ?? -1));
     }
-    fclose($pipes[0]);
-    $stdout = stream_get_contents($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    $code = proc_close($proc);
-
-    $combined = trim($stdout . ($stderr !== '' ? "\n" . $stderr : ''));
-    return [
-        'ok' => $code === 0,
-        'exit_code' => $code,
-        'output' => $combined !== '' ? $combined : ($code === 0 ? 'OK' : "git exited with code {$code}"),
-    ];
+    return $res;
 }
 
 function mcpDetectEnvVarHints(string $repoDir): array

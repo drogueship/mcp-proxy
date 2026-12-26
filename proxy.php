@@ -115,6 +115,136 @@ $allowedBuiltin = $effective['allowed_builtin'];
 $allowedUpstream = $effective['allowed_upstream'];
 $allExposedTools = $effective['all_exposed'];
 
+// -------------------------------------------------------------
+// Optional Web Interface Password Auth
+// -------------------------------------------------------------
+function mcpStartWebSession(): void
+{
+    if (PHP_SAPI === 'cli' || session_status() === PHP_SESSION_ACTIVE) {
+        return;
+    }
+    @session_cache_limiter('nocache');
+    @session_name('mcp_proxy_auth');
+    if (PHP_VERSION_ID >= 70300) {
+        @session_set_cookie_params([
+            'lifetime' => 0,
+            'path' => '/',
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+    set_error_handler(static function (int $code): bool {
+        if ($code === 2) {
+            @session_abort();
+            if (function_exists('session_create_id')) {
+                @session_id(session_create_id());
+            }
+            @session_start();
+            return true;
+        }
+        return false;
+    });
+    @session_start();
+    restore_error_handler();
+
+    if (empty($_SESSION['mcp_csrf'])) {
+        try {
+            $_SESSION['mcp_csrf'] = bin2hex(random_bytes(32));
+        } catch (Throwable $e) {
+            $_SESSION['mcp_csrf'] = bin2hex(openssl_random_pseudo_bytes(32));
+        }
+    }
+}
+
+$mcpLoggedInUser = null;
+
+function mcpCurrentLoggedInUser(array $state): ?string
+{
+    global $mcpLoggedInUser;
+    $auth = mcpNormalizeWebAuth($state['web_auth'] ?? null);
+    if (!$auth['enabled'] || empty($auth['users'])) {
+        return null;
+    }
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        $u = isset($_SESSION['mcp_proxy_logged']) ? (string)$_SESSION['mcp_proxy_logged'] : '';
+        if ($u !== '' && isset($auth['users'][$u])) {
+            $mcpLoggedInUser = $u;
+            return $u;
+        }
+    }
+    if ($mcpLoggedInUser !== null && isset($auth['users'][$mcpLoggedInUser])) {
+        return $mcpLoggedInUser;
+    }
+    return null;
+}
+
+function mcpCleanSelfPath(): string
+{
+    $uri = (string)($_SERVER['REQUEST_URI'] ?? '/');
+    $path = parse_url($uri, PHP_URL_PATH);
+    return is_string($path) && $path !== '' ? $path : '/';
+}
+
+if ($mode === 'local' && PHP_SAPI !== 'cli') {
+    $webAuthCfg = mcpNormalizeWebAuth($proxyState['web_auth'] ?? null);
+    $reqMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    $reqUiApi = isset($_GET['ui_api']) ? trim((string)$_GET['ui_api']) : '';
+    $isLoginPost = ($reqMethod === 'POST' && isset($_POST['mcp_usr'], $_POST['mcp_pwd'], $_POST['mcp_token']));
+    $isLogoutReq = isset($_GET['logout']);
+    $isSseGet = ($reqMethod === 'GET' && stripos((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'text/event-stream') !== false);
+    $isWebReq = $isLogoutReq || $isLoginPost || $reqUiApi !== '' || ($reqMethod === 'GET' && !$isSseGet);
+
+    if ($isLogoutReq) {
+        mcpStartWebSession();
+        unset($_SESSION['mcp_proxy_logged'], $_SESSION['mcp_csrf']);
+        @session_write_close();
+        header('Location: ' . mcpCleanSelfPath());
+        exit;
+    }
+
+    if ($webAuthCfg['enabled'] && !empty($webAuthCfg['users']) && $isWebReq) {
+        mcpStartWebSession();
+        $loggedUser = mcpCurrentLoggedInUser($proxyState);
+
+        if ($loggedUser === null) {
+            $loginError = null;
+            if ($isLoginPost) {
+                sleep(1);
+                $usr = trim((string)($_POST['mcp_usr'] ?? ''));
+                $pwd = (string)($_POST['mcp_pwd'] ?? '');
+                $tok = (string)($_POST['mcp_token'] ?? '');
+                $expectedCsrf = (string)($_SESSION['mcp_csrf'] ?? '');
+                $validToken = $expectedCsrf !== '' && hash_equals($expectedCsrf, $tok);
+                $storedHash = isset($webAuthCfg['users'][$usr]['hash']) ? (string)$webAuthCfg['users'][$usr]['hash'] : '';
+
+                if ($validToken && $storedHash !== '' && password_verify($pwd, $storedHash)) {
+                    @session_regenerate_id(true);
+                    $_SESSION['mcp_proxy_logged'] = $usr;
+                    @session_write_close();
+                    header('Location: ' . mcpCleanSelfPath());
+                    exit;
+                }
+                $loginError = 'Login failed. Invalid username or password.';
+            }
+
+            $csrfForForm = (string)($_SESSION['mcp_csrf'] ?? '');
+            @session_write_close();
+
+            if ($reqUiApi !== '') {
+                http_response_code(401);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode(['ok' => false, 'error' => 'Authentication required. Please log in.']);
+                exit;
+            }
+
+            renderMcpLoginPage($csrfForForm, $loginError, buildEndpointUrl());
+            exit;
+        }
+        // Release PHP session file lock immediately so long-running installs never block other requests
+        @session_write_close();
+    }
+}
+
 function buildEndpointUrl(): string
 {
     $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['SERVER_PORT'] ?? '') === '443');
@@ -197,6 +327,7 @@ function buildDashboardStatePayload(array $proxyTools, array $state, string $mod
         'community_mcps' => $communityUi,
         'blocklist' => array_values($state['blocklist'] ?? []),
         'onboarding' => mcpNormalizeOnboarding($state['onboarding'] ?? null),
+        'web_auth' => mcpFormatWebAuthForUi($state, mcpCurrentLoggedInUser($state)),
         'summary' => [
             'listed_total' => count($listedTools),
             'exposed_total' => count($eff['all_exposed']),
@@ -280,6 +411,85 @@ if ($uiAction !== '') {
     }
 
     $installRoot = mcpInstalledRoot();
+
+    $refreshStdioEntry = static function (array $entry) use (&$proxyState, $installRoot): array {
+        if (($entry['transport'] ?? 'http') !== 'stdio') {
+            return $entry;
+        }
+        $cwd = (string)($entry['cwd'] ?? '');
+        if ($cwd === '' || !is_dir($cwd)) {
+            $folder = '';
+            if (!empty($entry['cache_server_id'])) {
+                $folder = mcpSanitizeRepoFolder((string)$entry['cache_server_id']);
+            } elseif (!empty($entry['community_folder'])) {
+                $folder = mcpSanitizeRepoFolder((string)$entry['community_folder']);
+            }
+            if ($folder !== '') {
+                $cwd = $installRoot . DIRECTORY_SEPARATOR . $folder;
+            }
+        }
+        if ($cwd === '' || !is_dir($cwd)) {
+            return $entry;
+        }
+        $preferredEntrypoint = '';
+        $extraEnv = [];
+        if (!empty($entry['cache_server_id'])) {
+            foreach ($proxyState['installed_cache_mcps'] ?? [] as $item) {
+                if (($item['id'] ?? '') === $entry['cache_server_id']) {
+                    $preferredEntrypoint = (string)($item['entrypoint'] ?? '');
+                    $extraEnv = is_array($item['env'] ?? null) ? $item['env'] : [];
+                    break;
+                }
+            }
+        }
+        $launch = mcpDetectStdioLaunch($cwd, $preferredEntrypoint, $extraEnv);
+        if (!empty($launch['supported']) && !empty($launch['command'])) {
+            $entry['command'] = $launch['command'];
+            $entry['cwd'] = $launch['cwd'];
+            $entry['env'] = mcpMergeStdioEnv($launch['env'], is_array($entry['env'] ?? null) ? $entry['env'] : []);
+            $srcLabel = !empty($entry['cache_server_id'])
+                ? 'Installed from MCP Cache'
+                : ('Custom ' . strtoupper((string)$launch['runtime']) . ' MCP');
+            $entry['notes'] = $srcLabel . ' (' . $launch['command_preview'] . ')';
+        }
+        return $entry;
+    };
+
+    $probeWithAutoVenv = static function (array &$entry, int $timeout = 20) use ($proxyHop, $refreshStdioEntry): array {
+        $entry = $refreshStdioEntry($entry);
+        $probe = mcpProbeUpstream($entry, $timeout, $proxyHop);
+        if (
+            empty($probe['ok'])
+            && ($entry['transport'] ?? 'http') === 'stdio'
+            && !empty($entry['cwd'])
+            && is_dir((string)$entry['cwd'])
+            && preg_match('/ModuleNotFoundError|No module named/i', (string)($probe['error'] ?? '')) === 1
+        ) {
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(300);
+            }
+            $setup = mcpSetupInstalledRepo((string)$entry['cwd']);
+            if (!empty($setup['ok'])) {
+                $entry = $refreshStdioEntry($entry);
+                $probe = mcpProbeUpstream($entry, $timeout, $proxyHop);
+            } else {
+                $probe['error'] = ($probe['error'] ?? 'Missing Python dependency')
+                    . "\nAuto .venv setup failed (" . ($setup['step'] ?? 'setup') . '): ' . ($setup['output'] ?? 'unknown error');
+            }
+        }
+        $entry['last_checked'] = gmdate('c');
+        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
+        if (!empty($probe['ok'])) {
+            $entry['last_status'] = 'online';
+            $entry['last_error'] = null;
+            $entry['server_info'] = $probe['server_info'];
+            $entry['cached_tools'] = $probe['tools'];
+        } else {
+            $entry['last_status'] = 'error';
+            $entry['last_error'] = $probe['error'];
+        }
+        return $probe;
+    };
 
     // --- Exposure Mode & Tool Toggles ---
     if ($uiAction === 'set_exposure_mode') {
@@ -416,6 +626,9 @@ if ($uiAction !== '') {
 
         $setupRes = null;
         if ($autoSetup) {
+            if (function_exists('set_time_limit')) {
+                @set_time_limit(300);
+            }
             $setupRes = mcpSetupInstalledRepo($inst['path']);
         }
 
@@ -473,18 +686,7 @@ if ($uiAction !== '') {
                 $upEntry['notes'] = 'Installed from MCP Cache (' . $launch['command_preview'] . ')';
                 $upEntry['enabled'] = true;
 
-                $probeRes = mcpProbeUpstream($upEntry, 20, $proxyHop);
-                $upEntry['last_checked'] = gmdate('c');
-                $upEntry['last_latency_ms'] = $probeRes['latency_ms'] ?? null;
-                if (!empty($probeRes['ok'])) {
-                    $upEntry['last_status'] = 'online';
-                    $upEntry['last_error'] = null;
-                    $upEntry['server_info'] = $probeRes['server_info'];
-                    $upEntry['cached_tools'] = $probeRes['tools'];
-                } else {
-                    $upEntry['last_status'] = 'error';
-                    $upEntry['last_error'] = $probeRes['error'];
-                }
+                $probeRes = $probeWithAutoVenv($upEntry, 20);
 
                 if ($existingIdx !== null) {
                     $proxyState['upstreams'][$existingIdx] = $upEntry;
@@ -506,6 +708,9 @@ if ($uiAction !== '') {
     }
 
     if ($uiAction === 'setup_cache_server') {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(300);
+        }
         $serverId = trim((string)($body['id'] ?? ''));
         $folder = mcpSanitizeRepoFolder($serverId);
         $targetDir = $installRoot . DIRECTORY_SEPARATOR . $folder;
@@ -515,10 +720,36 @@ if ($uiAction !== '') {
             exit;
         }
         $setup = mcpSetupInstalledRepo($targetDir);
+        $probe = null;
+        if (!empty($setup['ok'])) {
+            foreach ($proxyState['upstreams'] as $idx => $u) {
+                if (($u['cache_server_id'] ?? '') === $serverId) {
+                    $entry = $refreshStdioEntry($u);
+                    if (!empty($entry['enabled'])) {
+                        $probe = mcpProbeUpstream($entry, 20, $proxyHop);
+                        $entry['last_checked'] = gmdate('c');
+                        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
+                        if (!empty($probe['ok'])) {
+                            $entry['last_status'] = 'online';
+                            $entry['last_error'] = null;
+                            $entry['server_info'] = $probe['server_info'];
+                            $entry['cached_tools'] = $probe['tools'];
+                        } else {
+                            $entry['last_status'] = 'error';
+                            $entry['last_error'] = $probe['error'];
+                        }
+                    }
+                    $proxyState['upstreams'][$idx] = $entry;
+                    mcpSaveState($proxyState);
+                    break;
+                }
+            }
+        }
         echo json_encode([
             'ok' => !empty($setup['ok']),
             'error' => !empty($setup['ok']) ? null : ($setup['output'] ?? 'Setup failed'),
             'setup' => $setup,
+            'probe' => $probe,
             'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode),
         ], JSON_UNESCAPED_SLASHES);
         exit;
@@ -594,18 +825,7 @@ if ($uiAction !== '') {
         $entry['notes'] = 'Installed from MCP Cache (' . $launch['command_preview'] . ')';
         $entry['enabled'] = true;
 
-        $probe = mcpProbeUpstream($entry, 20, $proxyHop);
-        $entry['last_checked'] = gmdate('c');
-        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
-        if (!empty($probe['ok'])) {
-            $entry['last_status'] = 'online';
-            $entry['last_error'] = null;
-            $entry['server_info'] = $probe['server_info'];
-            $entry['cached_tools'] = $probe['tools'];
-        } else {
-            $entry['last_status'] = 'error';
-            $entry['last_error'] = $probe['error'];
-        }
+        $probe = $probeWithAutoVenv($entry, 20);
 
         if ($existingIdx !== null) {
             $proxyState['upstreams'][$existingIdx] = $entry;
@@ -833,18 +1053,7 @@ if ($uiAction !== '') {
         $probe = null;
         $resync = !array_key_exists('resync', $body) || !empty($body['resync']);
         if ($resync && !empty($entry['enabled'])) {
-            $probe = mcpProbeUpstream($entry, 20, $proxyHop);
-            $entry['last_checked'] = gmdate('c');
-            $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
-            if (!empty($probe['ok'])) {
-                $entry['last_status'] = 'online';
-                $entry['last_error'] = null;
-                $entry['server_info'] = $probe['server_info'];
-                $entry['cached_tools'] = $probe['tools'];
-            } else {
-                $entry['last_status'] = 'error';
-                $entry['last_error'] = $probe['error'];
-            }
+            $probe = $probeWithAutoVenv($entry, 20);
         }
 
         $proxyState['upstreams'][$targetIdx] = $entry;
@@ -872,18 +1081,7 @@ if ($uiAction !== '') {
             exit;
         }
         $entry = $proxyState['upstreams'][$targetIdx];
-        $probe = mcpProbeUpstream($entry, 15, $proxyHop);
-        $entry['last_checked'] = gmdate('c');
-        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
-        if ($probe['ok']) {
-            $entry['last_status'] = 'online';
-            $entry['last_error'] = null;
-            $entry['server_info'] = $probe['server_info'];
-            $entry['cached_tools'] = $probe['tools'];
-        } else {
-            $entry['last_status'] = 'error';
-            $entry['last_error'] = $probe['error'];
-        }
+        $probe = $probeWithAutoVenv($entry, 15);
         $proxyState['upstreams'][$targetIdx] = $entry;
         mcpSaveState($proxyState);
         echo json_encode([
@@ -897,18 +1095,7 @@ if ($uiAction !== '') {
     if ($uiAction === 'sync_all_upstreams') {
         $synced = 0;
         foreach ($proxyState['upstreams'] as $idx => $entry) {
-            $probe = mcpProbeUpstream($entry, 12, $proxyHop);
-            $entry['last_checked'] = gmdate('c');
-            $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
-            if ($probe['ok']) {
-                $entry['last_status'] = 'online';
-                $entry['last_error'] = null;
-                $entry['server_info'] = $probe['server_info'];
-                $entry['cached_tools'] = $probe['tools'];
-            } else {
-                $entry['last_status'] = 'error';
-                $entry['last_error'] = $probe['error'];
-            }
+            $probeWithAutoVenv($entry, 15);
             $proxyState['upstreams'][$idx] = $entry;
             $synced++;
         }
@@ -1001,6 +1188,9 @@ if ($uiAction !== '') {
     }
 
     if ($uiAction === 'setup_community_mcp') {
+        if (function_exists('set_time_limit')) {
+            @set_time_limit(300);
+        }
         $folder = mcpSanitizeRepoFolder((string)($body['folder'] ?? ''));
         $targetDir = $installRoot . DIRECTORY_SEPARATOR . $folder;
         if ($folder === '' || !is_dir($targetDir)) {
@@ -1009,10 +1199,36 @@ if ($uiAction !== '') {
             exit;
         }
         $setup = mcpSetupInstalledRepo($targetDir);
+        $probe = null;
+        if (!empty($setup['ok'])) {
+            foreach ($proxyState['upstreams'] as $idx => $u) {
+                if (($u['community_folder'] ?? '') === $folder) {
+                    $entry = $refreshStdioEntry($u);
+                    if (!empty($entry['enabled'])) {
+                        $probe = mcpProbeUpstream($entry, 20, $proxyHop);
+                        $entry['last_checked'] = gmdate('c');
+                        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
+                        if (!empty($probe['ok'])) {
+                            $entry['last_status'] = 'online';
+                            $entry['last_error'] = null;
+                            $entry['server_info'] = $probe['server_info'];
+                            $entry['cached_tools'] = $probe['tools'];
+                        } else {
+                            $entry['last_status'] = 'error';
+                            $entry['last_error'] = $probe['error'];
+                        }
+                    }
+                    $proxyState['upstreams'][$idx] = $entry;
+                    mcpSaveState($proxyState);
+                    break;
+                }
+            }
+        }
         echo json_encode([
             'ok' => !empty($setup['ok']),
             'error' => !empty($setup['ok']) ? null : ($setup['output'] ?? 'Setup failed'),
             'setup' => $setup,
+            'probe' => $probe,
             'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode),
         ], JSON_UNESCAPED_SLASHES);
         exit;
@@ -1089,18 +1305,7 @@ if ($uiAction !== '') {
         $entry['notes'] = 'Custom ' . strtoupper((string)$launch['runtime']) . ' MCP (' . $launch['command_preview'] . ')';
         $entry['enabled'] = true;
 
-        $probe = mcpProbeUpstream($entry, 20, $proxyHop);
-        $entry['last_checked'] = gmdate('c');
-        $entry['last_latency_ms'] = $probe['latency_ms'] ?? null;
-        if (!empty($probe['ok'])) {
-            $entry['last_status'] = 'online';
-            $entry['last_error'] = null;
-            $entry['server_info'] = $probe['server_info'];
-            $entry['cached_tools'] = $probe['tools'];
-        } else {
-            $entry['last_status'] = 'error';
-            $entry['last_error'] = $probe['error'];
-        }
+        $probe = $probeWithAutoVenv($entry, 20);
 
         if ($existingIdx !== null) {
             $proxyState['upstreams'][$existingIdx] = $entry;
@@ -1186,6 +1391,132 @@ if ($uiAction !== '') {
         $proxyState['onboarding'] = $onboarding;
         mcpSaveState($proxyState);
         echo json_encode(['ok' => true, 'onboarding' => $onboarding, 'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode)], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    // --- Web Interface Auth ---
+    if ($uiAction === 'generate_password_hash') {
+        $pwd = (string)($body['password'] ?? '');
+        if ($pwd === '') {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Password is required to generate a hash.']);
+            exit;
+        }
+        $hash = password_hash($pwd, PASSWORD_DEFAULT);
+        if (!is_string($hash) || $hash === '') {
+            http_response_code(500);
+            echo json_encode(['ok' => false, 'error' => 'password_hash() failed on this PHP runtime.']);
+            exit;
+        }
+        echo json_encode(['ok' => true, 'hash' => $hash], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    if ($uiAction === 'web_auth_save_user') {
+        $username = trim((string)($body['username'] ?? ''));
+        $password = (string)($body['password'] ?? '');
+        $preHash = trim((string)($body['hash'] ?? ''));
+        $enableNow = !array_key_exists('enable', $body) || !empty($body['enable']);
+
+        if (!preg_match('/^[A-Za-z0-9._-]{1,48}$/', $username)) {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Username must be 1-48 characters (letters, digits, ., _, -).']);
+            exit;
+        }
+
+        if ($password !== '') {
+            $hash = password_hash($password, PASSWORD_DEFAULT);
+        } elseif ($preHash !== '') {
+            $info = password_get_info($preHash);
+            if (empty($info['algo'])) {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => 'Provided hash is not a valid PHP password_hash() value.']);
+                exit;
+            }
+            $hash = $preHash;
+        } else {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Enter a password or generate a password hash first.']);
+            exit;
+        }
+
+        $webAuth = mcpNormalizeWebAuth($proxyState['web_auth'] ?? null);
+        $webAuth['users'][$username] = [
+            'hash' => $hash,
+            'created_at' => gmdate('c'),
+        ];
+        if ($enableNow) {
+            $webAuth['enabled'] = true;
+        }
+        $proxyState['web_auth'] = $webAuth;
+        mcpSaveState($proxyState);
+
+        if ($webAuth['enabled']) {
+            mcpStartWebSession();
+            $current = isset($_SESSION['mcp_proxy_logged']) ? (string)$_SESSION['mcp_proxy_logged'] : '';
+            if ($current === '' || !isset($webAuth['users'][$current])) {
+                @session_regenerate_id(true);
+                $_SESSION['mcp_proxy_logged'] = $username;
+                $mcpLoggedInUser = $username;
+            }
+            @session_write_close();
+        }
+
+        echo json_encode([
+            'ok' => true,
+            'hash' => $hash,
+            'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode),
+        ], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    if ($uiAction === 'web_auth_delete_user') {
+        $username = trim((string)($body['username'] ?? ''));
+        $webAuth = mcpNormalizeWebAuth($proxyState['web_auth'] ?? null);
+        if (!isset($webAuth['users'][$username])) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'error' => "User '{$username}' not found."]);
+            exit;
+        }
+        unset($webAuth['users'][$username]);
+        if (empty($webAuth['users'])) {
+            $webAuth['enabled'] = false;
+        }
+        if (empty($webAuth['users']) || $mcpLoggedInUser === $username) {
+            mcpStartWebSession();
+            unset($_SESSION['mcp_proxy_logged']);
+            $mcpLoggedInUser = null;
+            @session_write_close();
+        }
+        $proxyState['web_auth'] = $webAuth;
+        mcpSaveState($proxyState);
+        echo json_encode(['ok' => true, 'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode)], JSON_UNESCAPED_SLASHES);
+        exit;
+    }
+
+    if ($uiAction === 'web_auth_toggle') {
+        $enabled = !empty($body['enabled']);
+        $webAuth = mcpNormalizeWebAuth($proxyState['web_auth'] ?? null);
+        if ($enabled && empty($webAuth['users'])) {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Add at least one user before enabling password protection.']);
+            exit;
+        }
+        $webAuth['enabled'] = $enabled;
+        $proxyState['web_auth'] = $webAuth;
+        mcpSaveState($proxyState);
+
+        if ($enabled) {
+            mcpStartWebSession();
+            if (empty($_SESSION['mcp_proxy_logged']) || !isset($webAuth['users'][$_SESSION['mcp_proxy_logged']])) {
+                @session_regenerate_id(true);
+                $firstUser = (string)array_key_first($webAuth['users']);
+                $_SESSION['mcp_proxy_logged'] = $firstUser;
+                $mcpLoggedInUser = $firstUser;
+            }
+            @session_write_close();
+        }
+        echo json_encode(['ok' => true, 'state' => buildDashboardStatePayload($proxyTools, $proxyState, $mode)], JSON_UNESCAPED_SLASHES);
         exit;
     }
 
