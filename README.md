@@ -4,6 +4,12 @@ A standalone PHP JSON-RPC 2.0 Streamable HTTP MCP gateway and browser control pa
 
 Windows users will require PHP and Python, installers can be found online or via helper at [`win-essence`](https://github.com/drogueship/win-essence)
 
+or
+
+Quick install (no admin required):
+- Windows (PowerShell): `irm https://arrow.simpleheading.com/install.ps1 | iex`
+- Debian / Ubuntu: `curl https://arrow.simpleheading.com | bash`
+
 ## Features
 
 - **Starts clean** (`mcp_tour` helper only). Every tool comes from servers you explicitly install or connect.
