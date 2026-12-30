@@ -8,7 +8,7 @@ or
 
 Quick install (no admin required):
 - Windows (PowerShell): `irm https://arrow.simpleheading.com/install.ps1 | iex`
-- Debian / Ubuntu: `curl https://arrow.simpleheading.com | bash`
+- Debian / Ubuntu: `curl https://arrow.simpleheading.com/install.sh | bash`
 
 ## Features
 
