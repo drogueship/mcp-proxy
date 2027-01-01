@@ -8,6 +8,8 @@ or
 
 Quick install (no admin required):
 - Windows (PowerShell): `irm https://arrow.simpleheading.com/install.ps1 | iex`
+
+Requires python3 python3-venv php-cli:
 - Debian / Ubuntu: `curl https://arrow.simpleheading.com/install.sh | bash`
 
 ## Features
