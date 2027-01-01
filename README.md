@@ -10,7 +10,7 @@ Quick install:
 - Windows (PowerShell): `irm https://arrow.simpleheading.com/install.ps1 | iex`
 - Debian / Ubuntu: `curl https://arrow.simpleheading.com/install.sh | bash`
 
-The Debian / Ubuntu installer uses apt to install `python3-venv` and any other missing dependencies; it requires root or sudo.
+On Debian / Ubuntu, root or sudo is needed only if dependencies are missing. The installer uses apt to install `python3-venv` and any other missing dependencies.
 
 ## Features
 

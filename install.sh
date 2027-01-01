@@ -201,7 +201,11 @@ ensure_deps() {
 
     if command -v python3 >/dev/null 2>&1; then
         ok "Found $(python3 --version) ($(command -v python3))"
-        if command -v apt-get >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            if [[ "$(dpkg-query -W -f='${db:Status-Status}' python3-venv 2>/dev/null)" != "installed" ]]; then
+                missing_pkgs+=(python3-venv)
+            fi
+        elif ! python3 -m venv --help >/dev/null 2>&1; then
             missing_pkgs+=(python3-venv)
         fi
         if ! python3 -m pip --version >/dev/null 2>&1; then
@@ -237,6 +241,7 @@ ensure_deps() {
         if command -v sudo >/dev/null 2>&1; then
             sudo_cmd=(sudo)
         else
+            err "Missing dependencies may prevent MCP servers from working."
             err "Need root privileges (sudo not found) to run: apt-get install -y ${missing_pkgs[*]}"
             exit 1
         fi
