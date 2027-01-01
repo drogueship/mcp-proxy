@@ -6,9 +6,11 @@ Windows users will require PHP and Python, installers can be found online or via
 
 or
 
-Quick install (no admin required):
+Quick install:
 - Windows (PowerShell): `irm https://arrow.simpleheading.com/install.ps1 | iex`
 - Debian / Ubuntu: `curl https://arrow.simpleheading.com/install.sh | bash`
+
+The Debian / Ubuntu installer uses apt to install `python3-venv` and any other missing dependencies; it requires root or sudo.
 
 ## Features
 

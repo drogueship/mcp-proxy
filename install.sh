@@ -201,7 +201,7 @@ ensure_deps() {
 
     if command -v python3 >/dev/null 2>&1; then
         ok "Found $(python3 --version) ($(command -v python3))"
-        if ! python3 -m venv --help >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
             missing_pkgs+=(python3-venv)
         fi
         if ! python3 -m pip --version >/dev/null 2>&1; then
