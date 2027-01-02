@@ -166,6 +166,7 @@ function renderMcpDashboard(array $bootstrapState): void
 {
     header('Content-Type: text/html; charset=utf-8');
     $isLocal = ($bootstrapState['mode'] ?? 'local') === 'local';
+    $canShutdown = !empty($bootstrapState['can_shutdown']);
     $endpointUrl = (string)($bootstrapState['endpoint_url'] ?? 'http://127.0.0.1:8080/');
     $bootstrapJson = json_encode($bootstrapState, JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
     ?>
@@ -677,6 +678,52 @@ function renderMcpDashboard(array $bootstrapState): void
         .chip.secret { color: #fcd34d; border-color: rgba(245,158,11,0.55); }
         .inline-group { display: flex; gap: 8px; align-items: stretch; }
         .inline-group input { flex: 1; }
+        .tab-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+
+        /* Portrait / Mobile Responsive Layout */
+        @media (max-width: 900px) {
+            .shell { padding: 14px 12px 48px; }
+            .topbar { padding: 14px; margin-bottom: 16px; gap: 12px; }
+            .top-actions { width: 100%; }
+            .tabs {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 8px;
+                margin-bottom: 12px;
+                align-items: stretch;
+            }
+            .tab-btn {
+                width: 100%;
+                margin-top: 0;
+                padding: 10px 12px;
+                justify-content: space-between;
+                text-align: left;
+                white-space: normal;
+                line-height: 1.25;
+                border: 2px solid var(--border);
+                box-shadow: 3px 3px 0 0 var(--shadow);
+            }
+            .tab-btn.active {
+                margin-top: 0;
+                padding: 10px 12px;
+                border: 2px solid var(--border-hi);
+                border-top: 3px solid var(--accent);
+                border-bottom: 2px solid var(--border-hi);
+                box-shadow: 4px 4px 0 0 var(--shadow);
+            }
+            .tab-count { margin-left: auto; flex-shrink: 0; }
+            .tab-stage { padding: 14px 12px 18px; }
+            .split-layout { grid-template-columns: 1fr; }
+            .search-input { max-width: none; }
+        }
+        @media (max-width: 520px) {
+            .brand h1 { font-size: 1.08rem; }
+            .top-actions .btn { flex: 1 1 calc(50% - 6px); justify-content: center; }
+            .tab-btn { font-size: 0.72rem; letter-spacing: 0.02em; padding: 9px 10px; gap: 6px; }
+            .env-row { grid-template-columns: 1fr; }
+            .toast-wrap { left: 12px; right: 12px; bottom: 12px; }
+            .toast { max-width: none; }
+        }
     </style>
 </head>
 <body>
@@ -695,7 +742,8 @@ function renderMcpDashboard(array $bootstrapState): void
             <button class="btn btn-primary btn-plus" id="btnOpenAddWizard" type="button" title="Add MCP Cache, HTTP Upstream, or Git MCP" <?= $isLocal ? '' : 'disabled' ?>>＋ Add</button>
             <button class="btn" id="btnToggleSeeMore" type="button" title="Toggle Compact ('See More') vs Full Tool Exposure Mode" <?= $isLocal ? '' : 'disabled' ?>>🔎 See More: OFF</button>
             <button class="btn" id="btnOpenAuthModal" type="button" title="Manage Web UI User/Password Padlock" <?= $isLocal ? '' : 'disabled' ?>>🔓 Auth Off</button>
-            <a class="btn btn-danger" id="btnLogout" href="?logout=1" style="display:none;" title="Sign out of Web Control Panel">⏻ Logout</a>
+            <a class="btn btn-danger" id="btnLogout" href="?logout=1" style="display:none;" title="Sign out of Web Control Panel">🚪 Logout</a>
+            <button class="btn btn-danger" id="btnShutdownProxy" type="button" style="<?= $canShutdown ? '' : 'display:none;' ?>" title="Shut down local MCP Proxy server">⏻ Shutdown</button>
         </div>
     </header>
 
@@ -705,10 +753,10 @@ function renderMcpDashboard(array $bootstrapState): void
 
     <div class="tab-frame">
     <nav class="tabs" role="tablist">
-        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="catalog" type="button">📦 MCP Cache Catalog <span class="tab-count" id="tabCountCatalog">0</span></button>
-        <button class="tab-btn" role="tab" aria-selected="false" data-tab="upstreams" type="button">🔌 Upstreams &amp; Tools <span class="tab-count" id="tabCountUpstreams">0</span></button>
-        <button class="tab-btn" role="tab" aria-selected="false" data-tab="community" type="button">🌐 Custom Git MCPs <span class="tab-count" id="tabCountCommunity">0</span></button>
-        <button class="tab-btn" role="tab" aria-selected="false" data-tab="setup" type="button">📖 Client Setup &amp; Mode</button>
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="catalog" type="button"><span class="tab-label">📦 MCP Cache Catalog</span><span class="tab-count" id="tabCountCatalog">0</span></button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="upstreams" type="button"><span class="tab-label">🔌 Upstreams &amp; Tools</span><span class="tab-count" id="tabCountUpstreams">0</span></button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="community" type="button"><span class="tab-label">🌐 Custom Git MCPs</span><span class="tab-count" id="tabCountCommunity">0</span></button>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="setup" type="button"><span class="tab-label">📖 Client Setup &amp; Mode</span></button>
     </nav>
 
     <div class="tab-stage">
@@ -1272,7 +1320,7 @@ function renderMcpDashboard(array $bootstrapState): void
         $('catalogCountBadge').textContent = `${filtered.length} available`;
 
         const installAllBtn = $('btnInstallLoadAll');
-        const pendingAll = filtered.filter((srv) => !srv.installed || !srv.loaded);
+        const pendingAll = filtered.filter((srv) => srv.platform_supported !== false && (!srv.installed || !srv.loaded));
         if (!batchInstalling) {
             if (isLocal && pendingAll.length > 0) {
                 installAllBtn.style.display = 'inline-flex';
@@ -1308,6 +1356,10 @@ function renderMcpDashboard(array $bootstrapState): void
                 ? (srv.load_status === 'online' ? `<span class="badge badge-green">● Loaded (${srv.loaded_tools_count} tools)</span>` : '<span class="badge badge-red">● Load Error</span>')
                 : (srv.installed ? '<span class="badge badge-blue">Installed</span>' : '<span class="badge badge-muted">Not Installed</span>');
             const modeBadge = srv.default_mode ? `<span class="badge badge-amber">default: ${esc(srv.default_mode)}</span>` : '';
+            const unsupportedPlatform = srv.platform_supported === false;
+            const platformBadge = unsupportedPlatform
+                ? `<span class="badge badge-red">⚠ ${esc((srv.platforms || []).join('/'))} only</span>`
+                : '';
             return `
             <div class="item-card">
                 <div class="item-top">
@@ -1315,18 +1367,21 @@ function renderMcpDashboard(array $bootstrapState): void
                         <div class="item-title">
                             <span>${esc(srv.icon || '📦')} ${esc(srv.name || srv.id)}</span>
                             ${statusBadge}
+                            ${platformBadge}
                             <span class="badge badge-purple">${esc(srv.category || 'mcp')}</span>
                             ${srv.version ? `<span class="badge badge-muted">v${esc(srv.version)}</span>` : ''}
                             ${modeBadge}
                         </div>
                         <div class="item-desc">${esc(srv.description || '')}</div>
                         <div class="item-url" style="margin-top:5px;">id: ${esc(srv.id)} · path: ${esc(srv.path)} ${srv.default_prefix ? '· prefix: ' + esc(srv.default_prefix) + '__' : ''}</div>
+                        ${unsupportedPlatform && srv.platform_reason ? `<div style="color:#fbbf24; font-size:0.78rem; margin-top:5px;">${esc(srv.platform_reason)}</div>` : ''}
                         ${srv.load_error ? `<div style="color:#fca5a5; font-size:0.78rem; margin-top:5px;">${esc(srv.load_error)}</div>` : ''}
                     </div>
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                         ${!srv.installed ? `
-                            <button class="btn btn-sm btn-primary" type="button" data-install-srv="${esc(srv.id)}" data-source-id="${esc(srv.source_id)}" ${isLocal ? '' : 'disabled'}>⬇ Install &amp; Load</button>
+                            <button class="btn btn-sm ${unsupportedPlatform ? 'btn-amber' : 'btn-primary'}" type="button" data-install-srv="${esc(srv.id)}" data-source-id="${esc(srv.source_id)}" ${unsupportedPlatform && srv.platform_reason ? `title="${esc(srv.platform_reason)}"` : ''} ${isLocal ? '' : 'disabled'}>⬇ Install &amp; Load</button>
                         ` : `
+                            ${(isLocal && srv.upstream_id && srv.has_web_ui) ? `<a class="btn btn-sm btn-green" href="?server_ui=${encodeURIComponent(srv.upstream_id)}" target="_blank" rel="noopener">🌐 Open UI</a>` : ''}
                             ${srv.upstream_id ? `<button class="btn btn-sm" type="button" data-config-stdio="${esc(srv.upstream_id)}" ${isLocal ? '' : 'disabled'}>⚙ Config / Env</button>` : ''}
                             <button class="btn btn-sm" type="button" data-setup-srv="${esc(srv.id)}" ${isLocal ? '' : 'disabled'}>⚙ Setup .venv</button>
                             <label class="switch" title="Load/Unload ${esc(srv.id)} into proxy">
@@ -1379,6 +1434,9 @@ function renderMcpDashboard(array $bootstrapState): void
                     </div>
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                         <button class="btn btn-sm" type="button" data-sync-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>🔄 Sync</button>
+                        ${(isLocal && up.has_web_ui)
+                            ? `<a class="btn btn-sm btn-green" href="?server_ui=${encodeURIComponent(up.id)}" target="_blank" rel="noopener">🌐 Open UI</a>`
+                            : ''}
                         ${up.transport === 'stdio'
                             ? `<button class="btn btn-sm" type="button" data-config-stdio="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>⚙ Config${up.env_count ? ` (${up.env_count} env)` : ''}</button>`
                             : `<button class="btn btn-sm" type="button" data-edit-up="${esc(up.id)}" ${isLocal ? '' : 'disabled'}>✎ Edit</button>`}
@@ -1568,19 +1626,55 @@ function renderMcpDashboard(array $bootstrapState): void
         }
     });
 
+    const shutdownBtn = $('btnShutdownProxy');
+    if (shutdownBtn) {
+        shutdownBtn.addEventListener('click', async () => {
+            if (!stateData.can_shutdown) return;
+            if (!confirm('Shut down the local MCP Proxy server? Connected MCP clients will disconnect until you start it again.')) return;
+            shutdownBtn.disabled = true;
+            shutdownBtn.textContent = '⏳ Stopping...';
+            try {
+                await apiCall('shutdown_proxy', {}, 8000);
+            } catch (err) {
+                // Connection reset during shutdown is expected; only surface explicit HTTP/API errors
+                if (err && err.message && /HTTP (4|5)\d\d|only supported|Authentication/i.test(err.message)) {
+                    toast(err.message, 'err');
+                    shutdownBtn.disabled = false;
+                    shutdownBtn.textContent = '⏻ Shutdown';
+                    return;
+                }
+            }
+            const banner = document.createElement('div');
+            banner.className = 'banner banner-amber';
+            banner.innerHTML = '⏻ <strong>MCP Proxy has shut down.</strong> You can close this tab or start the proxy again from your launcher.';
+            const shell = document.querySelector('.shell');
+            const tabFrame = document.querySelector('.tab-frame');
+            if (shell && tabFrame) shell.insertBefore(banner, tabFrame);
+            document.querySelectorAll('button, input, select, textarea').forEach((el) => { el.disabled = true; });
+            shutdownBtn.textContent = '⏻ Stopped';
+            toast('MCP Proxy shut down');
+        });
+    }
+
     $('catalogSearch').addEventListener('input', (e) => { catalogQuery = e.target.value; renderCatalog(); });
 
     $('btnInstallLoadAll').addEventListener('click', async () => {
         if (batchInstalling || stateData.mode !== 'local') return;
         const q = catalogQuery.trim().toLowerCase();
-        const queue = (stateData.catalog_servers || []).filter((srv) => {
+        const matchingPending = (stateData.catalog_servers || []).filter((srv) => {
             if (srv.installed && srv.loaded) return false;
             if (!q) return true;
             const hay = `${srv.id} ${srv.name} ${srv.category} ${srv.description} ${(srv.tags || []).join(' ')}`.toLowerCase();
             return hay.includes(q);
         });
+        const skippedUnsupported = matchingPending.filter((srv) => srv.platform_supported === false);
+        const queue = matchingPending.filter((srv) => srv.platform_supported !== false);
         if (queue.length === 0) {
-            toast('All matching catalog servers are already installed and loaded');
+            if (skippedUnsupported.length > 0) {
+                toast(`Skipped unsupported on ${stateData.platform || stateData.os_family || 'this platform'}: ${skippedUnsupported.map((s) => s.id).join(', ')}`, 'err');
+            } else {
+                toast('All matching catalog servers are already installed and loaded');
+            }
             return;
         }
         batchInstalling = true;
@@ -1610,10 +1704,13 @@ function renderMcpDashboard(array $bootstrapState): void
                     toast(`${srv.id}: ${err.message}`, 'err');
                 }
             }
+            const skipSuffix = skippedUnsupported.length > 0
+                ? ` (skipped ${skippedUnsupported.length} unsupported on ${stateData.platform || stateData.os_family || 'this platform'}: ${skippedUnsupported.map((s) => s.id).join(', ')})`
+                : '';
             toast(
                 failCount === 0
-                    ? `Installed & loaded all ${okCount} server(s)`
-                    : `Finished: ${okCount} online, ${failCount} failed (check error details)`,
+                    ? `Installed & loaded all ${okCount} server(s)${skipSuffix}`
+                    : `Finished: ${okCount} online, ${failCount} failed${skipSuffix}`,
                 failCount === 0 ? 'ok' : 'err'
             );
         } finally {

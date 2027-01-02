@@ -397,6 +397,31 @@ function mcpMergeStdioEnv(array $launchEnv, array $existingEnv): array
     return $merged;
 }
 
+function mcpFindServerWebUi(array $up): ?string
+{
+    if (($up['transport'] ?? 'http') !== 'stdio') {
+        return null;
+    }
+    $cwd = trim((string)($up['cwd'] ?? ''));
+    if ($cwd === '' || !is_dir($cwd)) {
+        return null;
+    }
+    $realCwd = realpath($cwd);
+    if ($realCwd === false) {
+        return null;
+    }
+    foreach (['web_ui.php', 'web_ui.html'] as $candidate) {
+        $full = $realCwd . DIRECTORY_SEPARATOR . $candidate;
+        if (is_file($full)) {
+            $realFull = realpath($full);
+            if ($realFull !== false && strcasecmp(dirname($realFull), $realCwd) === 0) {
+                return $realFull;
+            }
+        }
+    }
+    return null;
+}
+
 function mcpFormatUpstreamForUi(array $up): array
 {
     $auth = (string)($up['auth_header'] ?? '');
@@ -434,6 +459,7 @@ function mcpFormatUpstreamForUi(array $up): array
         'expose_in_public' => !empty($up['expose_in_public']),
         'has_auth' => $auth !== '',
         'auth_preview' => $auth !== '' ? (substr($auth, 0, 10) . '••••') : '',
+        'has_web_ui' => mcpFindServerWebUi($up) !== null,
         'env_items' => $envItems,
         'env_count' => count($envItems),
         'notes' => (string)($up['notes'] ?? ''),

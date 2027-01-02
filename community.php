@@ -348,10 +348,30 @@ function mcpSetupInstalledRepo(string $repoDir, bool $forcePerServerVenv = false
         $venvPy = mcpVenvPythonPath($venvRoot);
         $venvLabel = $useShared ? 'shared .venv' : '.venv';
 
+        $venvDir = $venvRoot . DIRECTORY_SEPARATOR . '.venv';
+        if (is_file($venvPy)) {
+            $rCheckPip = mcpRunProcess([$venvPy, '-m', 'pip', '--version'], $venvRoot, 15);
+            if (!$rCheckPip['ok']) {
+                // Clean up broken/partial venv left behind by a previous missing-ensurepip failure
+                mcpSafeDeleteDirectory($venvDir, $venvRoot);
+            }
+        }
+
         if (!is_file($venvPy)) {
+            if (is_dir($venvDir)) {
+                mcpSafeDeleteDirectory($venvDir, $venvRoot);
+            }
             $rVenv = mcpRunProcess([$sysPy, '-m', 'venv', '.venv'], $venvRoot, 90);
             if (!$rVenv['ok']) {
-                return ['ok' => false, 'step' => "{$venvLabel}: python -m venv .venv", 'output' => $rVenv['output']];
+                // Remove partial .venv so future installs don't mistake it for a valid environment
+                if (is_dir($venvDir)) {
+                    mcpSafeDeleteDirectory($venvDir, $venvRoot);
+                }
+                $out = (string)($rVenv['output'] ?? '');
+                if (PHP_OS_FAMILY === 'Linux' && (stripos($out, 'ensurepip') !== false || stripos($out, 'venv') !== false)) {
+                    $out = trim($out . "\n\nHint (Debian/Ubuntu): sudo apt-get update && sudo apt-get install -y python3-venv python3-pip");
+                }
+                return ['ok' => false, 'step' => "{$venvLabel}: python -m venv .venv", 'output' => $out];
             }
         }
 

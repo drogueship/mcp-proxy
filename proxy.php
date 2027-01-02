@@ -189,10 +189,11 @@ if ($mode === 'local' && PHP_SAPI !== 'cli') {
     $webAuthCfg = mcpNormalizeWebAuth($proxyState['web_auth'] ?? null);
     $reqMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
     $reqUiApi = isset($_GET['ui_api']) ? trim((string)$_GET['ui_api']) : '';
+    $reqServerUi = isset($_GET['server_ui']) ? trim((string)$_GET['server_ui']) : '';
     $isLoginPost = ($reqMethod === 'POST' && isset($_POST['mcp_usr'], $_POST['mcp_pwd'], $_POST['mcp_token']));
     $isLogoutReq = isset($_GET['logout']);
     $isSseGet = ($reqMethod === 'GET' && stripos((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'text/event-stream') !== false);
-    $isWebReq = $isLogoutReq || $isLoginPost || $reqUiApi !== '' || ($reqMethod === 'GET' && !$isSseGet);
+    $isWebReq = $isLogoutReq || $isLoginPost || $reqUiApi !== '' || $reqServerUi !== '' || ($reqMethod === 'GET' && !$isSseGet);
 
     if ($isLogoutReq) {
         mcpStartWebSession();
@@ -221,7 +222,10 @@ if ($mode === 'local' && PHP_SAPI !== 'cli') {
                     @session_regenerate_id(true);
                     $_SESSION['mcp_proxy_logged'] = $usr;
                     @session_write_close();
-                    header('Location: ' . mcpCleanSelfPath());
+                    $redirectTarget = $reqServerUi !== ''
+                        ? (mcpCleanSelfPath() . '?server_ui=' . rawurlencode($reqServerUi))
+                        : mcpCleanSelfPath();
+                    header('Location: ' . $redirectTarget);
                     exit;
                 }
                 $loginError = 'Login failed. Invalid username or password.';
@@ -230,7 +234,7 @@ if ($mode === 'local' && PHP_SAPI !== 'cli') {
             $csrfForForm = (string)($_SESSION['mcp_csrf'] ?? '');
             @session_write_close();
 
-            if ($reqUiApi !== '') {
+            if ($reqUiApi !== '' || ($reqServerUi !== '' && $reqMethod !== 'GET')) {
                 http_response_code(401);
                 header('Content-Type: application/json; charset=utf-8');
                 echo json_encode(['ok' => false, 'error' => 'Authentication required. Please log in.']);
@@ -312,7 +316,9 @@ function buildDashboardStatePayload(array $proxyTools, array $state, string $mod
         'bundled_servers' => 0,
         'php_version' => PHP_VERSION,
         'os_family' => PHP_OS_FAMILY,
+        'platform' => mcpCurrentPlatform(),
         'is_windows' => PHP_OS_FAMILY === 'Windows',
+        'can_shutdown' => ($mode === 'local' && PHP_SAPI === 'cli-server'),
         'endpoint_url' => buildEndpointUrl(),
         'install_dir' => $installRoot,
         'state_file' => mcpStatePath(),
@@ -341,6 +347,50 @@ function buildDashboardStatePayload(array $proxyTools, array $state, string $mod
             'community_total' => count($communityUi),
         ],
     ];
+}
+
+// -------------------------------------------------------------
+// Generic Installed Server Web UI Hook (?server_ui=<upstream_id>)
+// -------------------------------------------------------------
+$serverUiId = isset($_GET['server_ui']) ? trim((string)$_GET['server_ui']) : '';
+if ($serverUiId !== '') {
+    if ($mode !== 'local') {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Installed server web UIs are only available in local mode.']);
+        exit;
+    }
+    $uiMethod = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+    if ($uiMethod !== 'GET' && (($_SERVER['HTTP_X_SANTA_DASHBOARD'] ?? '') !== '1')) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Missing dashboard CSRF header.']);
+        exit;
+    }
+    $matchedUp = null;
+    foreach ($proxyState['upstreams'] ?? [] as $u) {
+        if (($u['id'] ?? '') === $serverUiId) {
+            $matchedUp = $u;
+            break;
+        }
+    }
+    $uiFile = is_array($matchedUp) ? mcpFindServerWebUi($matchedUp) : null;
+    if ($matchedUp === null || $uiFile === null) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'Installed server web UI not found.']);
+        exit;
+    }
+    if (strtolower(pathinfo($uiFile, PATHINFO_EXTENSION)) === 'html') {
+        header('Content-Type: text/html; charset=utf-8');
+        readfile($uiFile);
+        exit;
+    }
+    $mcpServerUiContext = [
+        'upstream' => $matchedUp,
+        'proxy_hop' => $proxyHop,
+        'method' => $uiMethod,
+        'ui_url' => './?server_ui=' . rawurlencode($serverUiId),
+    ];
+    require $uiFile;
+    exit;
 }
 
 // -------------------------------------------------------------
@@ -617,10 +667,25 @@ if ($uiAction !== '') {
             exit;
         }
 
+        $platCheck = mcpCheckServerPlatform($matched);
+        if (!$platCheck['supported']) {
+            http_response_code(400);
+            echo json_encode([
+                'ok' => false,
+                'unsupported_platform' => true,
+                'error' => (string)$platCheck['reason'],
+            ], JSON_UNESCAPED_SLASHES);
+            exit;
+        }
+
         $inst = mcpInstallServerFromCatalog($matched, $installRoot);
         if (empty($inst['ok'])) {
-            http_response_code(500);
-            echo json_encode(['ok' => false, 'error' => $inst['error'] ?? 'Install failed.']);
+            http_response_code(!empty($inst['unsupported_platform']) ? 400 : 500);
+            echo json_encode([
+                'ok' => false,
+                'unsupported_platform' => !empty($inst['unsupported_platform']),
+                'error' => $inst['error'] ?? 'Install failed.',
+            ], JSON_UNESCAPED_SLASHES);
             exit;
         }
 
@@ -1520,6 +1585,78 @@ if ($uiAction !== '') {
         exit;
     }
 
+    if ($uiAction === 'shutdown_proxy') {
+        if (PHP_SAPI !== 'cli-server') {
+            http_response_code(400);
+            echo json_encode(['ok' => false, 'error' => 'Shutdown is only supported when running under PHP\'s standalone cli-server.']);
+            exit;
+        }
+
+        $myPid = (int)getmypid();
+        $targetPid = $myPid;
+
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $ppid = 0;
+            if (function_exists('posix_getppid')) {
+                $ppid = (int)posix_getppid();
+            } elseif (is_readable('/proc/self/status')) {
+                $statusTxt = (string)@file_get_contents('/proc/self/status');
+                if (preg_match('/^PPid:\s*(\d+)/m', $statusTxt, $m)) {
+                    $ppid = (int)$m[1];
+                }
+            }
+            if ($ppid > 1) {
+                $parentIsPhp = false;
+                if (is_readable("/proc/{$ppid}/comm")) {
+                    $comm = strtolower(trim((string)@file_get_contents("/proc/{$ppid}/comm")));
+                    $parentIsPhp = str_starts_with($comm, 'php');
+                } elseif (PHP_OS_FAMILY === 'Darwin') {
+                    $comm = strtolower(trim((string)@shell_exec('ps -o comm= -p ' . $ppid . ' 2>/dev/null')));
+                    $parentIsPhp = str_contains(basename($comm), 'php');
+                }
+                if ($parentIsPhp) {
+                    $targetPid = $ppid;
+                }
+            }
+        }
+
+        $payload = json_encode([
+            'ok' => true,
+            'message' => 'MCP Proxy is shutting down...',
+            'pid' => $targetPid,
+        ], JSON_UNESCAPED_SLASHES);
+
+        header('Content-Type: application/json; charset=utf-8');
+        header('Connection: close');
+        header('Content-Length: ' . strlen($payload));
+        echo $payload;
+        if (function_exists('ob_get_level')) {
+            while (ob_get_level() > 0) {
+                @ob_end_flush();
+            }
+        }
+        @flush();
+
+        register_shutdown_function(static function () use ($targetPid): void {
+            if ($targetPid <= 1) {
+                return;
+            }
+            if (PHP_OS_FAMILY === 'Windows') {
+                $cmd = 'start "" /B cmd /C "ping -n 2 127.0.0.1 >nul & taskkill /PID ' . $targetPid . ' /T /F >nul 2>&1"';
+                @pclose(@popen($cmd, 'r'));
+                return;
+            }
+            $shCmd = 'sleep 0.2; '
+                . 'if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl --user show -p MainPID --value mcp-proxy.service 2>/dev/null)" = "' . $targetPid . '" ]; then '
+                . 'systemctl --user stop mcp-proxy.service >/dev/null 2>&1 || kill -TERM ' . $targetPid . ' 2>/dev/null; '
+                . 'else '
+                . 'kill -TERM ' . $targetPid . ' 2>/dev/null; '
+                . 'fi';
+            @exec('nohup sh -c ' . escapeshellarg($shCmd) . ' >/dev/null 2>&1 &');
+        });
+        exit;
+    }
+
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => "Unknown dashboard API action '{$uiAction}'."]);
     exit;
@@ -1598,7 +1735,7 @@ if ($method === 'initialize') {
     $compactHint = $exposureMode === 'compact'
         ? ' Compact ("See More") mode is active: call mcp_discover_tools(group="list") or mcp_discover_tools(query="...") to inspect tools on demand, then invoke them with mcp_call_tool(name, arguments).'
         : '';
-    $instructions = "Standalone PHP MCP Proxy ({$mode} mode, zero bundled MCP servers). Tools are dynamically exposed from installed MCP Cache servers, custom Git stdio MCPs, and configured HTTP/SSE upstreams.{$compactHint}";
+    $instructions = "Standalone PHP MCP Proxy ({$mode} mode, zero bundled MCP servers). Tools are dynamically exposed from installed MCP Cache servers, custom Git stdio MCPs, and configured HTTP/SSE upstreams. If any server reports a missing runtime/plugin/binary or connection refused, call that server's *_setup_guide tool (or obs_connect with action='setup_guide') for exact download links, CLI install commands, and launch commands.{$compactHint}";
 
     echo json_encode([
         'jsonrpc' => '2.0',

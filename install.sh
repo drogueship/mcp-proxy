@@ -174,15 +174,34 @@ print_manual_install_instructions() {
     cat <<'EOF'
 
     This installer auto-installs dependencies on Debian/Ubuntu (apt) only.
-    Please install PHP CLI and Python 3 (with pip/venv) using your OS package manager,
+    Please install PHP CLI and Python 3 (with pip and venv/ensurepip) using your OS package manager,
     then re-run this script:
 
-      Fedora / RHEL:  sudo dnf install php-cli php-mbstring php-xml python3 python3-pip
-      Arch Linux:     sudo pacman -S php python python-pip
-      macOS (Brew):   brew install php python3
-      Alpine:         sudo apk add php php-curl php-mbstring python3 py3-pip
+      Debian / Ubuntu: sudo apt-get update && sudo apt-get install -y php-cli php-curl php-mbstring php-sqlite3 php-xml python3 python3-pip python3-venv
+      Fedora / RHEL:   sudo dnf install php-cli php-mbstring php-xml python3 python3-pip
+      Arch Linux:      sudo pacman -S php python python-pip
+      macOS (Brew):    brew install php python3
+      Alpine:          sudo apk add php php-curl php-mbstring python3 py3-pip
 
 EOF
+}
+
+python_venv_works() {
+    # Note: on Debian/Ubuntu, `python3 -m venv --help` exits 0 even when python3-venv
+    # is NOT installed. Actually test creating a venv with working pip/ensurepip.
+    if ! python3 -c 'import venv, ensurepip' >/dev/null 2>&1; then
+        return 1
+    fi
+    local tmp_venv
+    tmp_venv="$(mktemp -d)"
+    if python3 -m venv "$tmp_venv/v" >/dev/null 2>&1 \
+        && [[ -x "$tmp_venv/v/bin/python3" ]] \
+        && "$tmp_venv/v/bin/python3" -m pip --version >/dev/null 2>&1; then
+        rm -rf "$tmp_venv"
+        return 0
+    fi
+    rm -rf "$tmp_venv"
+    return 1
 }
 
 ensure_deps() {
@@ -191,6 +210,7 @@ ensure_deps() {
     local missing_pkgs=()
     local need_php=0
     local need_py=0
+    local need_venv=0
 
     if command -v php >/dev/null 2>&1; then
         ok "Found PHP $(php -r 'echo PHP_VERSION;') ($(command -v php))"
@@ -201,14 +221,23 @@ ensure_deps() {
 
     if command -v python3 >/dev/null 2>&1; then
         ok "Found $(python3 --version) ($(command -v python3))"
-        if ! python3 -m venv --help >/dev/null 2>&1; then
+        if ! python_venv_works; then
+            need_venv=1
             missing_pkgs+=(python3-venv)
+            local py_mm
+            py_mm="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+            if [[ -n "$py_mm" ]] && command -v apt-cache >/dev/null 2>&1 && apt-cache show "python${py_mm}-venv" >/dev/null 2>&1; then
+                missing_pkgs+=("python${py_mm}-venv")
+            fi
+        else
+            ok "Verified Python 3 venv + pip support"
         fi
         if ! python3 -m pip --version >/dev/null 2>&1; then
             missing_pkgs+=(python3-pip)
         fi
     else
         need_py=1
+        need_venv=1
         missing_pkgs+=(python3 python3-pip python3-venv)
     fi
 
@@ -221,8 +250,8 @@ ensure_deps() {
     fi
 
     if ! command -v apt-get >/dev/null 2>&1; then
-        if [[ $need_php -eq 1 || $need_py -eq 1 ]]; then
-            err "Required runtime(s) missing and apt-get is not available."
+        if [[ $need_php -eq 1 || $need_py -eq 1 || $need_venv -eq 1 ]]; then
+            err "Required runtime(s) missing (${missing_pkgs[*]}) and apt-get is not available."
             print_manual_install_instructions
             exit 1
         else
@@ -245,6 +274,11 @@ ensure_deps() {
     "${sudo_cmd[@]}" apt-get update -qq
     "${sudo_cmd[@]}" apt-get install -y "${missing_pkgs[@]}"
     ok "Installed: ${missing_pkgs[*]}"
+
+    if ! python_venv_works; then
+        err "Python venv creation still failed after installing ${missing_pkgs[*]}. Install the matching python3.X-venv package and re-run."
+        exit 1
+    fi
 }
 
 # ---------------------------------------------------------------------------

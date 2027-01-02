@@ -380,6 +380,71 @@ function mcpLoadCatalogFromSource(array $source): array
     ];
 }
 
+function mcpCurrentPlatform(): string
+{
+    return match (PHP_OS_FAMILY) {
+        'Windows' => 'windows',
+        'Darwin' => 'macos',
+        'Linux' => 'linux',
+        default => strtolower(PHP_OS_FAMILY),
+    };
+}
+
+function mcpNormalizePlatformName(string $platform): string
+{
+    $p = strtolower(trim($platform));
+    return match ($p) {
+        'win', 'win32', 'win64', 'windows' => 'windows',
+        'mac', 'osx', 'darwin', 'macos' => 'macos',
+        'linux' => 'linux',
+        default => $p,
+    };
+}
+
+function mcpCheckServerPlatform(array $serverEntry, ?string $currentPlatform = null): array
+{
+    $os = mcpNormalizePlatformName($currentPlatform ?? mcpCurrentPlatform());
+    $rawPlatforms = $serverEntry['platforms'] ?? null;
+    if (!is_array($rawPlatforms) || empty($rawPlatforms)) {
+        return [
+            'supported' => true,
+            'current_platform' => $os,
+            'platforms' => [],
+            'reason' => null,
+        ];
+    }
+
+    $normPlatforms = [];
+    foreach ($rawPlatforms as $p) {
+        $n = mcpNormalizePlatformName((string)$p);
+        if ($n !== '' && !in_array($n, $normPlatforms, true)) {
+            $normPlatforms[] = $n;
+        }
+    }
+
+    if (empty($normPlatforms) || in_array($os, $normPlatforms, true)) {
+        return [
+            'supported' => true,
+            'current_platform' => $os,
+            'platforms' => $normPlatforms,
+            'reason' => null,
+        ];
+    }
+
+    $label = (string)($serverEntry['name'] ?? $serverEntry['id'] ?? 'This MCP server');
+    return [
+        'supported' => false,
+        'current_platform' => $os,
+        'platforms' => $normPlatforms,
+        'reason' => sprintf(
+            '%s is not supported on %s (supported platforms: %s).',
+            $label,
+            $os,
+            implode(', ', $normPlatforms)
+        ),
+    ];
+}
+
 function mcpLoadAllCatalogs(array $state, string $installRoot): array
 {
     $installedById = [];
@@ -427,18 +492,22 @@ function mcpLoadAllCatalogs(array $state, string $installRoot): array
                 : null;
             $linkedUp = $upstreamByCacheId[$sid] ?? null;
             $instMeta = $installedById[$sid] ?? [];
+            $platCheck = mcpCheckServerPlatform($srv);
 
             $allServers[] = array_merge($srv, [
                 'folder' => $folder,
                 'installed' => $isInstalled,
                 'installed_at' => $instMeta['installed_at'] ?? null,
                 'installed_path' => $isInstalled ? $targetDir : null,
+                'platform_supported' => $platCheck['supported'],
+                'platform_reason' => $platCheck['reason'],
                 'stdio_supported' => $launch ? !empty($launch['supported']) : true,
                 'stdio_ready' => $launch ? !empty($launch['ready']) : false,
                 'needs_setup' => $launch ? !empty($launch['needs_setup']) : false,
                 'command_preview' => $launch ? (string)$launch['command_preview'] : '',
                 'loaded' => is_array($linkedUp) && !empty($linkedUp['enabled']),
                 'upstream_id' => is_array($linkedUp) ? (string)($linkedUp['id'] ?? '') : '',
+                'has_web_ui' => is_array($linkedUp) && function_exists('mcpFindServerWebUi') && mcpFindServerWebUi($linkedUp) !== null,
                 'loaded_tools_count' => is_array($linkedUp) && is_array($linkedUp['cached_tools'] ?? null) ? count($linkedUp['cached_tools']) : 0,
                 'load_status' => is_array($linkedUp) ? (string)($linkedUp['last_status'] ?? 'unchecked') : 'unloaded',
                 'load_error' => is_array($linkedUp) ? ($linkedUp['last_error'] ?? null) : null,
@@ -461,6 +530,15 @@ function mcpInstallServerFromCatalog(array $serverEntry, string $installRoot): a
     $relPath = trim(str_replace('\\', '/', (string)($serverEntry['path'] ?? '')), '/');
     if ($sid === '' || $relPath === '' || strpos($relPath, '..') !== false) {
         return ['ok' => false, 'error' => 'Invalid catalog server entry.'];
+    }
+
+    $platCheck = mcpCheckServerPlatform($serverEntry);
+    if (!$platCheck['supported']) {
+        return [
+            'ok' => false,
+            'unsupported_platform' => true,
+            'error' => (string)$platCheck['reason'],
+        ];
     }
 
     $folder = mcpSanitizeRepoFolder($sid);
